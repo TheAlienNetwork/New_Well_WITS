@@ -305,7 +305,7 @@ def get_local_ip():
 # TCP Server
 # -----------------------------
 def client_handler(conn):
-    global neural_drill_connected
+    global neural_drill_connected, wits_output_format
     print("[WITS DEBUG] ===== client_handler() called - starting =====")
     sys.stdout.flush()
     try:
@@ -325,7 +325,6 @@ def client_handler(conn):
     print("[WITS DEBUG] Building initial WITS frame...")
     sys.stdout.flush()
     try:
-        global wits_output_format
         data = build_wits(decoded=(wits_output_format == "decoded"), xml=(wits_output_format == "xml"))
         print(f"[WITS DEBUG] WITS frame built successfully ({len(data)} bytes)")
         sys.stdout.flush()
@@ -358,7 +357,6 @@ def client_handler(conn):
             try:
                 # Check if connection is still alive
                 conn.settimeout(1.0)
-                global wits_output_format
                 data = build_wits(decoded=(wits_output_format == "decoded"), xml=(wits_output_format == "xml"))
                 conn.sendall(data.encode('utf-8'))
                 frames_sent += 1
