@@ -1603,7 +1603,7 @@ class Simulator(QWidget):
     
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Neural Drill WITS Simulator v1.11")
+        self.setWindowTitle("Neural Drill WITS Simulator v1.12")
         self.setGeometry(200, 200, 900, 750)
         
         # Connect signal to slot for thread-safe updates
@@ -2347,7 +2347,7 @@ class SplashScreen(QWidget):
             lbl.setMinimumSize(logo_w, logo_h)
             lbl.setStyleSheet("background-color: #1a252f;")
             layout.addWidget(lbl, 1)
-        title = QLabel("Neural Drill WITS Simulator v1.11")
+        title = QLabel("Neural Drill WITS Simulator v1.12")
         title.setFixedHeight(self.TITLE_HEIGHT)
         title.setStyleSheet("color: #ecf0f1; font-size: 16px; font-weight: bold; background-color: #1a252f; padding: 8px;")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
