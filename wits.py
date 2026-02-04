@@ -58,7 +58,6 @@ clients = []
 server_port = 7000
 neural_drill_connected = 0  # Connection status: 1 = connected, 0 = not connected
 surveys = []  # Store saved surveys
-wits_output_format = "raw"  # Output format: "raw", "decoded", or "xml"
 
 # EDR Simulation parameters
 edr_wob = 25.0  # Weight on Bit (klbs)
@@ -142,7 +141,7 @@ def evaluate_formula(formula, channel_dict):
 # -----------------------------
 # Build WITS frame
 # -----------------------------
-def build_wits(decoded=False, xml=False):
+def build_wits(decoded=False):
     def safe_float(val):
         """Convert value to float, handling None, NaN, and other edge cases"""
         try:
@@ -173,49 +172,6 @@ def build_wits(decoded=False, xml=False):
             return ival
         except (ValueError, TypeError):
             return 0
-    
-    if xml:
-        # XML WITS format
-        try:
-            now = datetime.datetime.now()
-            xml_frame = '<?xml version="1.0" encoding="UTF-8"?>\n'
-            xml_frame += '<WITS>\n'
-            xml_frame += f'  <Timestamp>{now.strftime("%Y-%m-%dT%H:%M:%S")}</Timestamp>\n'
-            xml_frame += '  <Records>\n'
-            
-            # Record 00 (Header)
-            xml_frame += '    <Record ID="00">\n'
-            xml_frame += f'      <Item ID="0101">{safe_int(time.time() - start_time)}</Item>\n'
-            xml_frame += f'      <Item ID="0102">{safe_float(MD):.2f}</Item>\n'
-            xml_frame += f'      <Item ID="0108">{safe_float(BIT):.2f}</Item>\n'
-            xml_frame += '    </Record>\n'
-            
-            # Record 02 (Depth-based Drilling Data)
-            xml_frame += '    <Record ID="02">\n'
-            for ch, (name, func) in wits_channels.items():
-                # Skip channels already in Record 00
-                if ch in ["0101", "0102", "0108"]:
-                    continue
-                try:
-                    val = func()
-                    if ch == "0101":
-                        val = safe_int(val)
-                        xml_frame += f'      <Item ID="{ch}" Name="{name}">{val}</Item>\n'
-                    else:
-                        val = safe_float(val)
-                        xml_frame += f'      <Item ID="{ch}" Name="{name}">{val:.2f}</Item>\n'
-                except Exception as e:
-                    print(f"[WITS WARNING] Error getting value for channel {ch} ({name}): {e}")
-                    xml_frame += f'      <Item ID="{ch}" Name="{name}">0.00</Item>\n'
-            xml_frame += '    </Record>\n'
-            xml_frame += '  </Records>\n'
-            xml_frame += '</WITS>\n'
-            return xml_frame
-        except Exception as e:
-            print(f"[WITS ERROR] Error building XML WITS frame: {e}")
-            import traceback
-            traceback.print_exc()
-            return '<?xml version="1.0" encoding="UTF-8"?>\n<WITS>\n  <Error>Failed to build XML frame</Error>\n</WITS>\n'
     
     if not decoded:
         try:
@@ -305,7 +261,7 @@ def get_local_ip():
 # TCP Server
 # -----------------------------
 def client_handler(conn):
-    global neural_drill_connected, wits_output_format
+    global neural_drill_connected
     print("[WITS DEBUG] ===== client_handler() called - starting =====")
     sys.stdout.flush()
     try:
@@ -325,7 +281,7 @@ def client_handler(conn):
     print("[WITS DEBUG] Building initial WITS frame...")
     sys.stdout.flush()
     try:
-        data = build_wits(decoded=(wits_output_format == "decoded"), xml=(wits_output_format == "xml"))
+        data = build_wits(decoded=False)
         print(f"[WITS DEBUG] WITS frame built successfully ({len(data)} bytes)")
         sys.stdout.flush()
         print("=" * 80)
@@ -357,7 +313,7 @@ def client_handler(conn):
             try:
                 # Check if connection is still alive
                 conn.settimeout(1.0)
-                data = build_wits(decoded=(wits_output_format == "decoded"), xml=(wits_output_format == "xml"))
+                data = build_wits(decoded=False)
                 conn.sendall(data.encode('utf-8'))
                 frames_sent += 1
                 
@@ -380,43 +336,32 @@ def client_handler(conn):
                         print("-" * 80)
                     else:
                         # Show summary for periodic logs
-                        if wits_output_format == "xml":
-                            # For XML format, show a summary
-                            record_count = data.count('<Record')
-                            item_count = data.count('<Item')
-                            print(f"  XML Format: {record_count} records, {item_count} items")
-                            # Show a sample of the XML
-                            lines = data.split('\n')
-                            sample_lines = [l.strip() for l in lines[:10] if l.strip()]
-                            print(f"  Sample: {' '.join(sample_lines[:3])}...")
-                        else:
-                            # For raw/decoded format
-                            lines = [l for l in data.split('\r\n') if l.strip()]
-                            # Count items in each record
-                            in_record_00 = False
-                            in_record_02 = False
-                            record_00_count = 0
-                            record_02_count = 0
-                            sample_channels = []
-                            
-                            for line in lines:
-                                if line == '00':
-                                    in_record_00 = True
-                                    in_record_02 = False
-                                elif line == '02':
-                                    in_record_02 = True
-                                    in_record_00 = False
-                                elif ',' in line:
-                                    if in_record_00:
-                                        record_00_count += 1
-                                    elif in_record_02:
-                                        record_02_count += 1
-                                        if len(sample_channels) < 5:
-                                            sample_channels.append(line)
-                            
-                            print(f"  Records: 00 ({record_00_count} items), 02 ({record_02_count} items)")
-                            if sample_channels:
-                                print(f"  Sample channels: {', '.join(sample_channels[:3])}...")
+                        lines = [l for l in data.split('\r\n') if l.strip()]
+                        # Count items in each record
+                        in_record_00 = False
+                        in_record_02 = False
+                        record_00_count = 0
+                        record_02_count = 0
+                        sample_channels = []
+                        
+                        for line in lines:
+                            if line == '00':
+                                in_record_00 = True
+                                in_record_02 = False
+                            elif line == '02':
+                                in_record_02 = True
+                                in_record_00 = False
+                            elif ',' in line:
+                                if in_record_00:
+                                    record_00_count += 1
+                                elif in_record_02:
+                                    record_02_count += 1
+                                    if len(sample_channels) < 5:
+                                        sample_channels.append(line)
+                        
+                        print(f"  Records: 00 ({record_00_count} items), 02 ({record_02_count} items)")
+                        if sample_channels:
+                            print(f"  Sample channels: {', '.join(sample_channels[:3])}...")
                     last_log_time = current_time
                 
                 # Send data at regular intervals (faster when simulation is running)
@@ -912,12 +857,11 @@ class Simulator(QWidget):
         wits_layout.addWidget(self.quick_checkbox)
         wits_layout.addWidget(self.server_checkbox)
 
-        # Raw/Decoded/XML
+        # Raw/Decoded
         data_mode_layout = QHBoxLayout()
         data_mode_layout.addWidget(QLabel("Data View:"))
         self.data_mode = QComboBox()
-        self.data_mode.addItems(["Raw WITS", "Decoded WITS", "XML WITS"])
-        self.data_mode.currentTextChanged.connect(self.on_data_mode_changed)
+        self.data_mode.addItems(["Raw WITS", "Decoded WITS"])
         data_mode_layout.addWidget(self.data_mode)
         wits_layout.addLayout(data_mode_layout)
 
@@ -1088,15 +1032,6 @@ class Simulator(QWidget):
         address = f"{self.ip_label.text()}:{self.port_input.text()}"
         clipboard.setText(address)
         self.status.setText(f"Address copied: {address}")
-    
-    def on_data_mode_changed(self, text):
-        global wits_output_format
-        if text == "Raw WITS":
-            wits_output_format = "raw"
-        elif text == "Decoded WITS":
-            wits_output_format = "decoded"
-        elif text == "XML WITS":
-            wits_output_format = "xml"
 
     def start_sim(self):
         global running, quick_mode, server_mode, start_time, server_port
@@ -1146,8 +1081,7 @@ class Simulator(QWidget):
 
     def update_display_loop(self):
         while running and server_mode:
-            mode_text = self.data_mode.currentText()
-            data = build_wits(decoded=(mode_text == "Decoded WITS"), xml=(mode_text == "XML WITS"))
+            data = build_wits(decoded=self.data_mode.currentText() == "Decoded WITS")
             # Emit signal instead of directly updating UI
             self.data_update_signal.emit(data)
             time.sleep(0.1 if quick_mode else 1.0)
