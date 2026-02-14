@@ -6,6 +6,8 @@ import time
 import math
 import random
 import datetime
+import hashlib
+import base64
 import xml.etree.ElementTree as ET
 from collections import deque, defaultdict
 from PyQt6.QtWidgets import (
@@ -59,10 +61,19 @@ running = False
 quick_mode = False
 server_mode = True
 clients = []
+clients_lock = threading.Lock()  # Protects clients list for thread-safe add/remove
+server_listen_socket_ref = [None]  # [0] = listening socket; stop_sim closes it to release port
+server_ws_socket_ref = [None]  # [0] = WebSocket listen socket; stop_sim closes it
+rig_state_lock = threading.Lock()  # Protects rig globals for consistent WITS frame snapshots
 server_port = 7000
+# WITS Level 0 send interval (seconds). Industry typical: 1–10 sec; 1.0 = stable downstream feed.
+WITS_SEND_INTERVAL = 1.0
 neural_drill_connected = 0  # Connection status: 1 = connected, 0 = not connected
 surveys = []  # Store saved surveys
 wits_output_format = "raw"  # Output format: "raw", "decoded", "xml", or "witsml"
+wits_tcp_send_enabled = True   # Toggle: send WITS over TCP
+wits_ws_send_enabled = True    # Toggle: send WITS over WebSocket
+wits_feed_enabled = True       # Toggle: update in-app WITS Feed display
 
 # WITSML Configuration
 witsml_well_uid = "NeuralDrill-Well-001"
@@ -111,8 +122,13 @@ wits_channels = {
     "0118": ("Total EW", lambda: SURVEY_EW),
     "0119": ("A-Total", lambda: math.sqrt(SURVEY_NS**2 + SURVEY_EW**2)),
     "0121": ("B-Total", lambda: math.sqrt(SURVEY_NS**2 + SURVEY_EW**2 + SURVEY_TVD**2) if SURVEY_TVD > 0 else 0),
-    "0120": ("Neural Drill", lambda: neural_drill_connected)
 }
+# Per-channel enable: ch_id -> True/False. Missing key = enabled (default True).
+channel_enabled = {ch: True for ch in wits_channels}
+
+def _channel_enabled(ch):
+    """True if channel should be included in WITS output."""
+    return channel_enabled.get(ch, True)
 
 # -----------------------------
 # WITSML Channel to UOM (Unit of Measure) Mapping
@@ -144,7 +160,6 @@ witsml_uom_mapping = {
     "0008": "psi",    # Standpipe Pressure - psi
     "0009": "ppg",    # Mud Weight - pounds per gallon
     "0010": "g",      # Vibration - g-force
-    "0120": "unitless" # Neural Drill - unitless
 }
 
 # -----------------------------
@@ -177,11 +192,11 @@ def evaluate_formula(formula, channel_dict):
     for ch_id, (name, func) in channel_dict.items():
         try:
             safe_env[name] = func()
-        except:
+        except Exception:
             safe_env[name] = 0
     try:
         return eval(formula, {"__builtins__": {}}, safe_env)
-    except:
+    except Exception:
         return 0
 
 # -----------------------------
@@ -243,11 +258,12 @@ def build_witsml():
         witsml_frame += '      <columnIndex>0</columnIndex>\n'
         witsml_frame += '    </logCurveInfo>\n'
         
-        # Add logCurveInfo for each channel
+        # Add logCurveInfo for each channel (only enabled)
         column_index = 1
         for ch, (name, func) in wits_channels.items():
-            # Skip channels already in header or duplicates
             if ch in ["0101", "0102", "0108"]:
+                continue
+            if not _channel_enabled(ch):
                 continue
             # Get UOM for this channel
             uom = witsml_uom_mapping.get(ch, "unitless")
@@ -265,10 +281,12 @@ def build_witsml():
         # Index value (Bit Depth)
         witsml_frame += f'      <data>{safe_float(BIT):.2f},'
         
-        # Add data values for each channel
+        # Add data values for each channel (only enabled)
         data_values = []
         for ch, (name, func) in wits_channels.items():
             if ch in ["0101", "0102", "0108"]:
+                continue
+            if not _channel_enabled(ch):
                 continue
             try:
                 val = func()
@@ -329,136 +347,139 @@ def build_wits(decoded=False, xml=False, witsml=False):
             return ival
         except (ValueError, TypeError):
             return 0
-    
-    if witsml:
-        return build_witsml()
-    
-    if xml:
-        # XML WITS format
-        try:
-            now = datetime.datetime.now()
-            xml_frame = '<?xml version="1.0" encoding="UTF-8"?>\n'
-            xml_frame += '<WITS>\n'
-            xml_frame += f'  <Timestamp>{now.strftime("%Y-%m-%dT%H:%M:%S")}</Timestamp>\n'
-            xml_frame += '  <Records>\n'
-            
-            # Record 00 (Header)
-            xml_frame += '    <Record ID="00">\n'
-            xml_frame += f'      <Item ID="0101">{safe_int(time.time() - start_time)}</Item>\n'
-            xml_frame += f'      <Item ID="0102">{safe_float(MD):.2f}</Item>\n'
-            xml_frame += f'      <Item ID="0108">{safe_float(BIT):.2f}</Item>\n'
-            xml_frame += '    </Record>\n'
-            
-            # Record 02 (Depth-based Drilling Data)
-            xml_frame += '    <Record ID="02">\n'
-            for ch, (name, func) in wits_channels.items():
-                # Skip channels already in Record 00
-                if ch in ["0101", "0102", "0108"]:
-                    continue
-                try:
-                    val = func()
-                    if ch == "0101":
-                        val = safe_int(val)
-                        xml_frame += f'      <Item ID="{ch}" Name="{name}">{val}</Item>\n'
-                    else:
-                        val = safe_float(val)
-                        xml_frame += f'      <Item ID="{ch}" Name="{name}">{val:.2f}</Item>\n'
-                except Exception as e:
-                    print(f"[WITS WARNING] Error getting value for channel {ch} ({name}): {e}")
-                    xml_frame += f'      <Item ID="{ch}" Name="{name}">0.00</Item>\n'
-            xml_frame += '    </Record>\n'
-            xml_frame += '  </Records>\n'
-            xml_frame += '</WITS>\n'
-            return xml_frame
-        except Exception as e:
-            print(f"[WITS ERROR] Error building XML WITS frame: {e}")
-            import traceback
-            traceback.print_exc()
-            return '<?xml version="1.0" encoding="UTF-8"?>\n<WITS>\n  <Error>Failed to build XML frame</Error>\n</WITS>\n'
-    
-    if not decoded:
-        try:
-            # Standard WITS Level 0 (ASCII) format
-            # Record 00: Header record with well info, date, time
-            # Record 2: Depth-based drilling data
-            # Format: RecordID\r\nItemID,Value\r\n...\r\n
-            
-            # Get current date/time for Record 00
-            now = datetime.datetime.now()
-            date_str = now.strftime("%Y%m%d")  # YYYYMMDD
-            time_str = now.strftime("%H%M%S")  # HHMMSS
-            
-            # Build Record 00 (Header Record)
-            # Format: 00\r\nItemID,Value\r\n...
-            frame = "00\r\n"
-            frame += f"0101,{safe_int(time.time() - start_time)}\r\n"  # Elapsed time
-            frame += f"0102,{safe_float(MD):.2f}\r\n"  # Hole Depth
-            frame += f"0108,{safe_float(BIT):.2f}\r\n"  # Bit Depth
-        except Exception as e:
-            print(f"[WITS ERROR] Error building Record 00: {e}")
-            import traceback
-            traceback.print_exc()
-            frame = "00\r\n0101,0\r\n0102,0.00\r\n0108,0.00\r\n"
-        
-        # Build Record 2 (Depth-based Drilling Data)
-        # This is the main data record for continuous drilling parameters
-        try:
-            frame += "02\r\n"
-            for ch, (name, func) in wits_channels.items():
-                # Skip channels already in Record 00
-                if ch in ["0101", "0102", "0108"]:
-                    continue
-                try:
-                    val = func()
-                    # Handle special case for Time (channel 0101) which should be int
-                    if ch == "0101":
-                        val = safe_int(val)
-                        frame += f"{ch},{val}\r\n"
-                    else:
-                        val = safe_float(val)
-                        frame += f"{ch},{val:.2f}\r\n"
-                except Exception as e:
-                    # If function fails, send 0.0
-                    print(f"[WITS WARNING] Error getting value for channel {ch} ({name}): {e}")
-                    frame += f"{ch},0.00\r\n"
-        except Exception as e:
-            print(f"[WITS ERROR] Error building Record 02: {e}")
-            import traceback
-            traceback.print_exc()
-        
-        return frame
-    else:
-        frame = "Neural Drill\n"
-        frame += "=" * 50 + "\n"
-        for ch, (name, func) in wits_channels.items():
+
+    with rig_state_lock:
+        if witsml:
+            return build_witsml()
+        if xml:
             try:
-                val = func()
-                if ch == "0101":
-                    val = safe_int(val)
-                    frame += f"{name} = {val}\n"
-                else:
-                    val = safe_float(val)
-                    frame += f"{name} = {val:.2f}\n"
+                now = datetime.datetime.now()
+                xml_frame = '<?xml version="1.0" encoding="UTF-8"?>\n'
+                xml_frame += '<WITS>\n'
+                xml_frame += f'  <Timestamp>{now.strftime("%Y-%m-%dT%H:%M:%S")}</Timestamp>\n'
+                xml_frame += '  <Records>\n'
+                xml_frame += '    <Record ID="00">\n'
+                if _channel_enabled("0101"):
+                    xml_frame += f'      <Item ID="0101">{safe_int(time.time() - start_time)}</Item>\n'
+                if _channel_enabled("0102"):
+                    xml_frame += f'      <Item ID="0102">{safe_float(MD):.2f}</Item>\n'
+                if _channel_enabled("0108"):
+                    xml_frame += f'      <Item ID="0108">{safe_float(BIT):.2f}</Item>\n'
+                xml_frame += '    </Record>\n'
+                xml_frame += '    <Record ID="02">\n'
+                for ch, (name, func) in wits_channels.items():
+                    if ch in ["0101", "0102", "0108"]:
+                        continue
+                    if not _channel_enabled(ch):
+                        continue
+                    try:
+                        val = func()
+                        if ch == "0101":
+                            val = safe_int(val)
+                            xml_frame += f'      <Item ID="{ch}" Name="{name}">{val}</Item>\n'
+                        else:
+                            val = safe_float(val)
+                            xml_frame += f'      <Item ID="{ch}" Name="{name}">{val:.2f}</Item>\n'
+                    except Exception as e:
+                        print(f"[WITS WARNING] Error getting value for channel {ch} ({name}): {e}")
+                        xml_frame += f'      <Item ID="{ch}" Name="{name}">0.00</Item>\n'
+                xml_frame += '    </Record>\n'
+                xml_frame += '  </Records>\n'
+                xml_frame += '</WITS>\n'
+                return xml_frame
             except Exception as e:
-                frame += f"{name} = 0.00\n"
-        return frame
+                print(f"[WITS ERROR] Error building XML WITS frame: {e}")
+                import traceback
+                traceback.print_exc()
+                return '<?xml version="1.0" encoding="UTF-8"?>\n<WITS>\n  <Error>Failed to build XML frame</Error>\n</WITS>\n'
+        if not decoded:
+            # Standard WITS Level 0 (ASCII): Record 00 (header) + Record 02 (drilling data), CRLF line endings.
+            # Packet delimiters && / !! per common WITS practice for clear frame boundaries.
+            try:
+                frame = "&&\r\n"
+                frame += "00\r\n"
+                if _channel_enabled("0101"):
+                    frame += f"0101,{safe_int(time.time() - start_time)}\r\n"
+                if _channel_enabled("0102"):
+                    frame += f"0102,{safe_float(MD):.2f}\r\n"
+                if _channel_enabled("0108"):
+                    frame += f"0108,{safe_float(BIT):.2f}\r\n"
+            except Exception as e:
+                print(f"[WITS ERROR] Error building Record 00: {e}")
+                import traceback
+                traceback.print_exc()
+                frame = "&&\r\n00\r\n0101,0\r\n0102,0.00\r\n0108,0.00\r\n"
+            try:
+                frame += "02\r\n"
+                for ch, (name, func) in wits_channels.items():
+                    if ch in ["0101", "0102", "0108"]:
+                        continue
+                    if not _channel_enabled(ch):
+                        continue
+                    try:
+                        val = func()
+                        if ch == "0101":
+                            val = safe_int(val)
+                            frame += f"{ch},{val}\r\n"
+                        else:
+                            val = safe_float(val)
+                            frame += f"{ch},{val:.2f}\r\n"
+                    except Exception as e:
+                        print(f"[WITS WARNING] Error getting value for channel {ch} ({name}): {e}")
+                        frame += f"{ch},0.00\r\n"
+            except Exception as e:
+                print(f"[WITS ERROR] Error building Record 02: {e}")
+                import traceback
+                traceback.print_exc()
+            frame += "!!\r\n"
+            return frame
+        else:
+            frame = "Neural Drill\n"
+            frame += "=" * 50 + "\n"
+            for ch, (name, func) in wits_channels.items():
+                if not _channel_enabled(ch):
+                    continue
+                try:
+                    val = func()
+                    if ch == "0101":
+                        val = safe_int(val)
+                        frame += f"{name} = {val}\n"
+                    else:
+                        val = safe_float(val)
+                        frame += f"{name} = {val:.2f}\n"
+                except Exception as e:
+                    frame += f"{name} = 0.00\n"
+            return frame
 
 # -----------------------------
 # Get Local IP Address
+# Prefer server IP (default route); use Ethernet IP only when plugged in via Ethernet (10.0.0.x).
 # -----------------------------
 def get_local_ip():
+    server_ip = None
     try:
-        # Connect to a remote address to determine local IP
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
+        server_ip = s.getsockname()[0]
+        s.close()
+    except OSError:
+        pass
+    # When plugged in via Ethernet (e.g. 10.0.0.x), use that IP instead of server IP
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.0.0.1", 80))
         ip = s.getsockname()[0]
         s.close()
-        return ip
-    except:
-        try:
-            return socket.gethostbyname(socket.gethostname())
-        except:
-            return "127.0.0.1"
+        if ip.startswith("10.0.0."):
+            return ip
+    except OSError:
+        pass
+    if server_ip:
+        return server_ip
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except OSError:
+        return "127.0.0.1"
 
 # -----------------------------
 # EDM (Electronic Drilling Measurement) File Parser
@@ -1054,208 +1075,298 @@ class EDM3DWidget(FigureCanvasQTAgg):
         self.draw()
 
 # -----------------------------
-# TCP Server
+# WebSocket helpers (stdlib-only; same WITS stream as TCP)
 # -----------------------------
-def client_handler(conn):
-    global neural_drill_connected, wits_output_format
-    print("[WITS DEBUG] ===== client_handler() called - starting =====")
-    sys.stdout.flush()
+def _ws_handshake(conn):
+    """Read HTTP upgrade request, send 101 response. Returns True on success."""
     try:
-        neural_drill_connected = 1  # Set connection status when client connects
-        frames_sent = 0
-        client_addr = conn.getpeername()
-        print(f"[WITS DEBUG] WITS Client connected from {client_addr[0]}:{client_addr[1]}")
-        sys.stdout.flush()
-    except Exception as e:
-        print(f"[WITS ERROR] Error in client_handler setup: {e}")
-        import traceback
-        traceback.print_exc()
-        sys.stdout.flush()
-        return
-    
-    # Send initial frame immediately when client connects (even if simulation not started)
-    print("[WITS DEBUG] Building initial WITS frame...")
-    sys.stdout.flush()
-    try:
-        data = build_wits(decoded=(wits_output_format == "decoded"), xml=(wits_output_format == "xml"), witsml=(wits_output_format == "witsml"))
-        print(f"[WITS DEBUG] WITS frame built successfully ({len(data)} bytes)")
-        sys.stdout.flush()
-        print("=" * 80)
-        print(f"[WITS DEBUG] Initial frame to {client_addr[0]}:{client_addr[1]} ({len(data)} bytes)")
-        print("-" * 80)
-        print(data)
-        print("-" * 80)
-        print(f"[WITS DEBUG] Frame bytes (hex): {data.encode('utf-8')[:100].hex()}...")
-        print("=" * 80)
-        sys.stdout.flush()
-        print(f"[WITS DEBUG] Sending frame to socket...")
-        sys.stdout.flush()
-        bytes_sent = conn.sendall(data.encode('utf-8'))
-        frames_sent += 1
-        print(f"[WITS DEBUG] ✓ Frame #{frames_sent} sent successfully ({len(data)} bytes transmitted)")
-        sys.stdout.flush()
-    except Exception as e:
-        print(f"[WITS ERROR] Failed to send initial frame to {client_addr}: {e}")
-        import traceback
-        traceback.print_exc()
-        sys.stdout.flush()
-        return
-    
-    # Continue sending data while connection is active
-    last_log_time = time.time()
-    log_interval = 5.0  # Log every 5 seconds
-    try:
-        while True:  # Keep connection alive and send data continuously
-            try:
-                # Check if connection is still alive
-                conn.settimeout(1.0)
-                data = build_wits(decoded=(wits_output_format == "decoded"), xml=(wits_output_format == "xml"), witsml=(wits_output_format == "witsml"))
-                conn.sendall(data.encode('utf-8'))
-                frames_sent += 1
-                
-                # Log periodically (every 5 seconds) or on first few frames
-                current_time = time.time()
-                should_log = (frames_sent <= 3) or (current_time - last_log_time >= log_interval)
-                
-                if should_log:
-                    print(f"[WITS DEBUG] Frame #{frames_sent} sent ({len(data)} bytes)")
-                    if frames_sent <= 3:
-                        # Show full frame for first 3 frames
-                        print("-" * 80)
-                        print(data)
-                        print("-" * 80)
-                        # Also show decoded version
-                        decoded = build_wits(decoded=True)
-                        print("[WITS DEBUG] Decoded frame:")
-                        print("-" * 80)
-                        print(decoded[:500] + "..." if len(decoded) > 500 else decoded)
-                        print("-" * 80)
-                    else:
-                        # Show summary for periodic logs
-                        if wits_output_format == "xml":
-                            # For XML format, show a summary
-                            record_count = data.count('<Record')
-                            item_count = data.count('<Item')
-                            print(f"  XML Format: {record_count} records, {item_count} items")
-                            # Show a sample of the XML
-                            lines = data.split('\n')
-                            sample_lines = [l.strip() for l in lines[:10] if l.strip()]
-                            print(f"  Sample: {' '.join(sample_lines[:3])}...")
-                        elif wits_output_format == "witsml":
-                            # For WITSML format, show a summary
-                            log_count = data.count('<log')
-                            curve_count = data.count('<logCurveInfo')
-                            print(f"  WITSML Format: {log_count} log(s), {curve_count} curve(s)")
-                            # Show a sample of the WITSML
-                            lines = data.split('\n')
-                            sample_lines = [l.strip() for l in lines[:15] if l.strip()]
-                            print(f"  Sample: {' '.join(sample_lines[:3])}...")
-                        else:
-                            # For raw/decoded format
-                            lines = [l for l in data.split('\r\n') if l.strip()]
-                            # Count items in each record
-                            in_record_00 = False
-                            in_record_02 = False
-                            record_00_count = 0
-                            record_02_count = 0
-                            sample_channels = []
-                            
-                            for line in lines:
-                                if line == '00':
-                                    in_record_00 = True
-                                    in_record_02 = False
-                                elif line == '02':
-                                    in_record_02 = True
-                                    in_record_00 = False
-                                elif ',' in line:
-                                    if in_record_00:
-                                        record_00_count += 1
-                                    elif in_record_02:
-                                        record_02_count += 1
-                                        if len(sample_channels) < 5:
-                                            sample_channels.append(line)
-                            
-                            print(f"  Records: 00 ({record_00_count} items), 02 ({record_02_count} items)")
-                            if sample_channels:
-                                print(f"  Sample channels: {', '.join(sample_channels[:3])}...")
-                    last_log_time = current_time
-                
-                # Send data at regular intervals (faster when simulation is running)
-                time.sleep(0.1 if (quick_mode or running) else 1.0)
-            except socket.timeout:
-                # Timeout is OK, just continue
-                continue
-            except Exception as e:
-                print(f"[WITS ERROR] Error sending WITS data to {client_addr}: {e}")
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 8192:
+            chunk = conn.recv(1024)
+            if not chunk:
+                return False
+            data += chunk
+        req = data.decode("utf-8", errors="replace")
+        key = None
+        for line in req.split("\r\n"):
+            if line.lower().startswith("sec-websocket-key:"):
+                key = line.split(":", 1)[1].strip()
                 break
-    finally:
-        # Remove connection from clients list and update status
-        if conn in clients:
-            clients.remove(conn)
-        # Update connection status based on remaining clients
-        neural_drill_connected = 1 if len(clients) > 0 else 0
-        print(f"WITS Client {client_addr[0]}:{client_addr[1]} disconnected. Total frames sent: {frames_sent}")
+        if not key:
+            return False
+        accept = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+        ).decode()
+        resp = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+        conn.sendall(resp.encode("utf-8"))
+        return True
+    except Exception:
+        return False
+
+def _ws_send_text(conn, text):
+    """Send a WebSocket text frame (opcode 0x81, unmasked)."""
+    payload = text.encode("utf-8")
+    n = len(payload)
+    if n < 126:
+        header = bytes([0x81, n])
+    else:
+        header = bytes([0x81, 126, (n >> 8) & 0xFF, n & 0xFF])
+    conn.sendall(header + payload)
+
+def _ws_client_handler(conn, addr):
+    """Send WITS over WebSocket (same format as TCP: raw/XML/WITSML per Data View)."""
+    global wits_output_format, wits_ws_send_enabled
+    if not _ws_handshake(conn):
         try:
             conn.close()
-        except:
+        except Exception:
+            pass
+        return
+    try:
+        conn.settimeout(10.0)
+        if hasattr(socket, "TCP_NODELAY"):
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+    frames_sent = 0
+    try:
+        while True:
+            if not wits_ws_send_enabled:
+                time.sleep(WITS_SEND_INTERVAL)
+                continue
+            data = build_wits(
+                decoded=(wits_output_format == "decoded"),
+                xml=(wits_output_format == "xml"),
+                witsml=(wits_output_format == "witsml"),
+            )
+            if data:
+                _ws_send_text(conn, data)
+                frames_sent += 1
+            time.sleep(WITS_SEND_INTERVAL)
+    except Exception as e:
+        print(f"[WITS WS] Send error to {addr[0]}:{addr[1]}: {e}")
+        sys.stdout.flush()
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    print(f"[WITS WS] Client {addr[0]}:{addr[1]} disconnected. Frames sent: {frames_sent}")
+    sys.stdout.flush()
+
+def server_websocket(port_ws, ready_callback=None):
+    """WebSocket server: send same WITS stream (raw/XML/WITSML) as WebSocket text frames."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server_ws_socket_ref[0] = s
+    try:
+        s.bind(("0.0.0.0", port_ws))
+        s.listen(5)
+        s.settimeout(1.0)
+        if ready_callback:
+            try:
+                ready_callback(None)
+            except Exception:
+                pass
+        print(f"[WITS] WebSocket server listening on 0.0.0.0:{port_ws} (same format as Data View)")
+        sys.stdout.flush()
+        while True:
+            try:
+                c, addr = s.accept()
+                print(f"[WITS WS] Connection from {addr[0]}:{addr[1]}")
+                sys.stdout.flush()
+                threading.Thread(target=_ws_client_handler, args=(c, addr), daemon=True).start()
+            except socket.timeout:
+                continue
+            except OSError as e:
+                if server_ws_socket_ref[0] is None:
+                    break
+                continue
+            except Exception:
+                continue
+    except Exception as e:
+        print(f"[WITS WS] Server error: {e}")
+        sys.stdout.flush()
+        if ready_callback:
+            try:
+                ready_callback(str(e))
+            except Exception:
+                pass
+    finally:
+        server_ws_socket_ref[0] = None
+        try:
+            s.close()
+        except Exception:
             pass
 
-def server(port):
+# -----------------------------
+# TCP Server — WITS Level 0 standard: one complete packet per send, persistent connection
+# -----------------------------
+def _wits_send_all(sock, data_bytes):
+    """Send one complete WITS packet (all bytes); raise on connection error or partial send."""
+    sent = 0
+    length = len(data_bytes)
+    while sent < length:
+        try:
+            n = sock.send(data_bytes[sent:])
+            if n == 0:
+                raise ConnectionError("socket send returned 0")
+            sent += n
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as e:
+            raise
+
+def client_handler(conn):
+    global neural_drill_connected, wits_output_format, wits_tcp_send_enabled
+    client_addr = ("?", 0)
+    frames_sent = 0
+    try:
+        client_addr = conn.getpeername()
+    except Exception:
+        pass
+    print(f"[WITS] Client connected from {client_addr[0]}:{client_addr[1]}")
+    sys.stdout.flush()
+
+    try:
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        conn.settimeout(10.0)
+        if hasattr(socket, 'TCP_NODELAY'):
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception as e:
+        print(f"[WITS] Socket options warning: {e}")
+        sys.stdout.flush()
+
+    # Send initial WITS frame only if TCP send is enabled
+    if wits_tcp_send_enabled:
+        data = build_wits(decoded=(wits_output_format == "decoded"), xml=(wits_output_format == "xml"), witsml=(wits_output_format == "witsml"))
+        if not data or not data.strip():
+            data = build_wits(decoded=False, xml=(wits_output_format == "xml"), witsml=(wits_output_format == "witsml"))
+        try:
+            _wits_send_all(conn, data.encode("utf-8"))
+            frames_sent += 1
+            neural_drill_connected = 1
+            print(f"[WITS] Initial frame sent to {client_addr[0]}:{client_addr[1]} ({len(data)} bytes, format={wits_output_format})")
+            sys.stdout.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ConnectionError) as e:
+            print(f"[WITS ERROR] Initial send failed to {client_addr}: {e}")
+            sys.stdout.flush()
+            with clients_lock:
+                if conn in clients:
+                    clients.remove(conn)
+                neural_drill_connected = 1 if len(clients) > 0 else 0
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+    else:
+        neural_drill_connected = 1
+
+    last_log_time = time.time()
+    log_interval = 5.0
+    try:
+        while True:
+            try:
+                if not wits_tcp_send_enabled:
+                    time.sleep(WITS_SEND_INTERVAL)
+                    continue
+                # One complete WITS packet per send (standard: single frame, then interval)
+                data = build_wits(decoded=(wits_output_format == "decoded"), xml=(wits_output_format == "xml"), witsml=(wits_output_format == "witsml"))
+                _wits_send_all(conn, data.encode("utf-8"))
+                frames_sent += 1
+                current_time = time.time()
+                if frames_sent <= 3 or (current_time - last_log_time >= log_interval):
+                    print(f"[WITS] Frame #{frames_sent} to {client_addr[0]}:{client_addr[1]} ({len(data)} bytes)")
+                    sys.stdout.flush()
+                    last_log_time = current_time
+                time.sleep(WITS_SEND_INTERVAL)
+            except socket.timeout:
+                continue
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ConnectionError) as e:
+                print(f"[WITS ERROR] Send to {client_addr[0]}:{client_addr[1]}: {e}")
+                sys.stdout.flush()
+                break
+    finally:
+        with clients_lock:
+            if conn in clients:
+                clients.remove(conn)
+            neural_drill_connected = 1 if len(clients) > 0 else 0
+        print(f"[WITS] Client {client_addr[0]}:{client_addr[1]} disconnected. Frames sent: {frames_sent}")
+        sys.stdout.flush()
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+def server(port, ready_callback=None):
+    """WITS Level 0 TCP server. ready_callback(None) on success, ready_callback(str) on bind/listen error."""
     global clients, neural_drill_connected
-    neural_drill_connected = 0  # Reset connection status when server starts
-    s = socket.socket()
+    neural_drill_connected = 0
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server_listen_socket_ref[0] = s
     try:
         s.bind(("0.0.0.0", port))
         s.listen(5)
-        s.settimeout(1)
-        print(f"WITS Server listening on 0.0.0.0:{port}")
-        print(f"[WITS DEBUG] Server ready to accept connections (running={running})")
-        print(f"[WITS DEBUG] Server socket: {s.getsockname()}")
-        sys.stdout.flush()  # Ensure output is flushed
-        # Accept connections continuously, regardless of 'running' state
-        # 'running' only controls the rig simulation loop, not server connections
+        s.settimeout(1.0)
+        if ready_callback:
+            try:
+                ready_callback(None)
+            except Exception:
+                pass
+        print(f"[WITS] Server listening on 0.0.0.0:{port} (WITS Level 0 TCP)")
+        sys.stdout.flush()
         connection_count = 0
         while True:
             try:
-                print(f"[WITS DEBUG] Waiting for connection (attempt {connection_count + 1})...")
-                sys.stdout.flush()
                 c, addr = s.accept()
                 connection_count += 1
-                print(f"[WITS DEBUG] ✓ Connection #{connection_count} accepted from {addr[0]}:{addr[1]}")
+                with clients_lock:
+                    clients.append(c)
+                print(f"[WITS] Connection #{connection_count} from {addr[0]}:{addr[1]}")
                 sys.stdout.flush()
-                clients.append(c)
-                # Update connection status when client connects
-                neural_drill_connected = 1 if len(clients) > 0 else 0
-                print(f"[WITS DEBUG] Active clients: {len(clients)}")
-                print(f"[WITS DEBUG] Starting client handler thread for {addr[0]}:{addr[1]}")
-                sys.stdout.flush()
-                thread = threading.Thread(target=client_handler, args=(c,), daemon=True)
-                thread.start()
-                print(f"[WITS DEBUG] Client handler thread started (thread ID: {thread.ident})")
-                sys.stdout.flush()
+                threading.Thread(target=client_handler, args=(c,), daemon=True).start()
             except socket.timeout:
-                # Timeout is normal, just continue waiting for connections
-                # Print a heartbeat every 10 timeouts (10 seconds) to show we're alive
-                if connection_count == 0 and (time.time() - start_time) % 10 < 1:
-                    print(f"[WITS DEBUG] Still waiting for connections... (server alive)")
-                    sys.stdout.flush()
+                continue
+            except OSError as e:
+                if server_listen_socket_ref[0] is None:
+                    break
+                print(f"[WITS ERROR] Server accept: {e}")
+                sys.stdout.flush()
                 continue
             except Exception as e:
-                print(f"[WITS ERROR] Server accept error: {e}")
-                import traceback
-                traceback.print_exc()
+                print(f"[WITS ERROR] Server accept: {e}")
                 sys.stdout.flush()
-                # Don't break on error, keep trying to accept connections
                 continue
+    except OSError as e:
+        err_msg = f"Port {port} in use or bind failed: {e}"
+        print(f"[WITS ERROR] {err_msg}")
+        sys.stdout.flush()
+        if ready_callback:
+            try:
+                ready_callback(err_msg)
+            except Exception:
+                pass
     except Exception as e:
-        print(f"Server Error: {e}")
+        err_msg = str(e)
+        print(f"[WITS ERROR] Server: {err_msg}")
+        sys.stdout.flush()
+        if ready_callback:
+            try:
+                ready_callback(err_msg)
+            except Exception:
+                pass
     finally:
+        server_listen_socket_ref[0] = None
         neural_drill_connected = 0
-        print("WITS Server stopped")  # Reset connection status when server stops
+        print("[WITS] Server stopped")
         try:
             s.close()
-        except:
+        except Exception:
             pass
 
 # -----------------------------
@@ -1264,16 +1375,30 @@ def server(port):
 def client_loop(host="127.0.0.1", port=7000, update_callback=None):
     global running
     try:
-        s = socket.socket()
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        s.settimeout(30.0)
+        if hasattr(socket, 'TCP_NODELAY'):
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         s.connect((host, port))
         while running:
-            data = s.recv(4096).decode()
-            if update_callback:
+            chunk = s.recv(4096)
+            if not chunk:
+                print("[WITS] Server closed connection")
+                break
+            try:
+                data = chunk.decode('utf-8', errors='replace')
+            except Exception as e:
+                print(f"[WITS] Decode error: {e}")
+                continue
+            if update_callback and data:
                 update_callback(data)
             time.sleep(0.1)
         s.close()
+    except OSError as e:
+        print(f"[WITS] Client: {e}")
     except Exception as e:
-        print("Client Error:", e)
+        print(f"[WITS] Client: {e}")
 
 # -----------------------------
 # Connection Sequence (Pumps Down, Pumps Up, Survey)
@@ -1283,40 +1408,34 @@ def connection_sequence():
     global STANDPIPE_PRESSURE, TORQUE, ROP, INC, AZ, TF, MTF, HTF, GAMMA
     global GAS, MUD_WEIGHT, VIBRATION
     global SURVEY_INC, SURVEY_AZ, SURVEY_TVD, SURVEY_NS, SURVEY_EW
-    
-    # Pumps Down - reduce pressure and flow
-    STANDPIPE_PRESSURE = random.uniform(500, 1000)  # Low pressure during connection
-    TORQUE = random.uniform(0.5, 2.0)  # Low torque
-    ROP = 0.0  # No drilling during connection
-    VIBRATION = random.uniform(0.1, 0.5)  # Low vibration during connection
-    time.sleep(2.0 if quick_mode else 10.0)  # Pumps down time
-    
-    # Pumps Up - restore pressure and flow
-    STANDPIPE_PRESSURE = random.uniform(2500, 3200)  # Restore pressure
-    TORQUE = random.uniform(6, 12)  # Restore torque
-    VIBRATION = random.uniform(1.5, 4.0)  # Restore vibration
-    time.sleep(2.0 if quick_mode else 10.0)  # Pumps up time
-    
-    # Survey Sequence - update survey values ONLY after survey is complete
-    time.sleep(1.0 if quick_mode else 5.0)  # Survey acquisition time
-    # Update survey-related values - these are the values that will be displayed
-    TF = random.uniform(0, 360)
-    MTF = random.uniform(0, 360)  # Magnetic Tool Face
-    HTF = random.uniform(0, 360)  # High Side Tool Face
-    # Update INC and AZ for future calculations
-    INC = max(0, min(90, INC + random.uniform(-0.3, 0.3)))  # Gradual inclination change
-    AZ = (AZ + random.uniform(-1, 1)) % 360  # Gradual azimuth change
-    # Update SURVEY values - these are what get displayed in WITS channels
-    SURVEY_INC = INC
-    SURVEY_AZ = AZ
-    SURVEY_TVD = TVD  # Capture current TVD at survey point
-    SURVEY_NS = NS  # Capture current NS at survey point
-    SURVEY_EW = EW  # Capture current EW at survey point
-    GAMMA = random.uniform(60, 140)
-    GAS = random.uniform(0, 5)  # Update gas reading
-    
-    # Restore ROP and continue drilling
-    ROP = random.uniform(40, 90) if not quick_mode else random.uniform(4000, 9000)
+    # Pumps Down
+    with rig_state_lock:
+        STANDPIPE_PRESSURE = random.uniform(500, 1000)
+        TORQUE = random.uniform(0.5, 2.0)
+        ROP = 0.0
+        VIBRATION = random.uniform(0.1, 0.5)
+    time.sleep(2.0 if quick_mode else 10.0)
+    # Pumps Up
+    with rig_state_lock:
+        STANDPIPE_PRESSURE = random.uniform(2500, 3200)
+        TORQUE = random.uniform(6, 12)
+        VIBRATION = random.uniform(1.5, 4.0)
+    time.sleep(2.0 if quick_mode else 10.0)
+    time.sleep(1.0 if quick_mode else 5.0)
+    with rig_state_lock:
+        TF = random.uniform(0, 360)
+        MTF = random.uniform(0, 360)
+        HTF = random.uniform(0, 360)
+        INC = max(0, min(90, INC + random.uniform(-0.3, 0.3)))
+        AZ = (AZ + random.uniform(-1, 1)) % 360
+        SURVEY_INC = INC
+        SURVEY_AZ = AZ
+        SURVEY_TVD = TVD
+        SURVEY_NS = NS
+        SURVEY_EW = EW
+        GAMMA = random.uniform(60, 140)
+        GAS = random.uniform(0, 5)
+        ROP = random.uniform(40, 90) if not quick_mode else random.uniform(4000, 9000)
 
 # -----------------------------
 # Rig Simulation Loop
@@ -1325,34 +1444,25 @@ def rig_loop():
     global MD, BIT, INC, AZ, TF, MTF, HTF, GAMMA, ROP, last_conn_md
     global GAS, TORQUE, STANDPIPE_PRESSURE, MUD_WEIGHT, VIBRATION
     while running and server_mode:
-        # Check if we need to make a connection (every 90 ft)
         if MD - last_conn_md >= connection_depth:
-            # Run connection sequence: pumps down, pumps up, survey
             connection_sequence()
             last_conn_md = MD
-        
-        # Increment depth by 1 ft continuously to simulate drilling deeper
         delta = 1.0
-        BIT += delta
-        MD += delta
-        calc_survey(delta)
-        
-        # Make all WITS values random/variable (except survey values)
-        ROP = random.uniform(40, 90) if not quick_mode else random.uniform(4000, 9000)
-        TF = random.uniform(0, 360)
-        MTF = random.uniform(0, 360)  # Magnetic Tool Face
-        HTF = random.uniform(0, 360)  # High Side Tool Face
-        GAMMA = random.uniform(60, 140)
-        # NOTE: INC and AZ are NOT updated here - they only update during connection sequence
-        # This ensures survey values (INC, AZ, Dip, A-Total, B-Total) remain constant between surveys
-        
-        # Update all channel values with random variations
-        GAS = random.uniform(0, 5)  # Gas reading (0-5 units)
-        TORQUE = random.uniform(6, 12)  # Torque (6-12 kft-lbs)
-        STANDPIPE_PRESSURE = random.uniform(2500, 3200)  # Standpipe Pressure (2500-3200 psi)
-        MUD_WEIGHT = random.uniform(10.0, 11.0)  # Mud Weight (10.0-11.0 ppg)
-        VIBRATION = random.uniform(1.5, 4.0)  # Vibration (1.5-4.0 g)
-        
+        with rig_state_lock:
+            BIT += delta
+            MD += delta
+            calc_survey(delta)
+        with rig_state_lock:
+            ROP = random.uniform(40, 90) if not quick_mode else random.uniform(4000, 9000)
+            TF = random.uniform(0, 360)
+            MTF = random.uniform(0, 360)
+            HTF = random.uniform(0, 360)
+            GAMMA = random.uniform(60, 140)
+            GAS = random.uniform(0, 5)
+            TORQUE = random.uniform(6, 12)
+            STANDPIPE_PRESSURE = random.uniform(2500, 3200)
+            MUD_WEIGHT = random.uniform(10.0, 11.0)
+            VIBRATION = random.uniform(1.5, 4.0)
         time.sleep(0.05 if quick_mode else 1)
 
 # -----------------------------
@@ -1603,7 +1713,7 @@ class Simulator(QWidget):
     
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Neural Drill WITS Simulator v1.12")
+        self.setWindowTitle("Neural Drill WITS Simulator v1.25")
         self.setGeometry(200, 200, 900, 750)
         
         # Connect signal to slot for thread-safe updates
@@ -1681,6 +1791,24 @@ class Simulator(QWidget):
         self.data_mode.currentTextChanged.connect(self.on_data_mode_changed)
         data_mode_layout.addWidget(self.data_mode)
         wits_layout.addLayout(data_mode_layout)
+        wits_layout.addWidget(QLabel("TCP and WebSocket (port+1) send the format selected above."))
+
+        # Send toggles: enable/disable WITS output
+        send_toggles_layout = QHBoxLayout()
+        self.wits_tcp_send_cb = QCheckBox("Send WITS over TCP")
+        self.wits_tcp_send_cb.setChecked(True)
+        self.wits_tcp_send_cb.toggled.connect(self.on_wits_tcp_send_toggled)
+        send_toggles_layout.addWidget(self.wits_tcp_send_cb)
+        self.wits_ws_send_cb = QCheckBox("Send WITS over WebSocket")
+        self.wits_ws_send_cb.setChecked(True)
+        self.wits_ws_send_cb.toggled.connect(self.on_wits_ws_send_toggled)
+        send_toggles_layout.addWidget(self.wits_ws_send_cb)
+        self.wits_feed_cb = QCheckBox("Update WITS Feed display")
+        self.wits_feed_cb.setChecked(True)
+        self.wits_feed_cb.toggled.connect(self.on_wits_feed_toggled)
+        send_toggles_layout.addWidget(self.wits_feed_cb)
+        send_toggles_layout.addStretch()
+        wits_layout.addLayout(send_toggles_layout)
 
         # Data display
         self.data_display = QTextEdit()
@@ -1703,10 +1831,11 @@ class Simulator(QWidget):
         channel_layout.addWidget(self.add_channel_btn, 1, 3)
         wits_layout.addLayout(channel_layout)
 
-        # Channel list
+        # Channel list (checkable: unchecked = channel disabled in WITS output)
         self.channel_list = QListWidget()
+        self.channel_list.itemChanged.connect(self.on_channel_item_changed)
         self.update_channel_list()
-        wits_layout.addWidget(QLabel("Active WITS Channels:"))
+        wits_layout.addWidget(QLabel("Active WITS Channels (uncheck to disable in output):"))
         wits_layout.addWidget(self.channel_list)
         
         wits_tab.setLayout(wits_layout)
@@ -1859,17 +1988,30 @@ class Simulator(QWidget):
         self.setLayout(main_layout)
 
     def update_channel_list(self):
+        self.channel_list.blockSignals(True)
         self.channel_list.clear()
         for ch, (name, func) in wits_channels.items():
-            self.channel_list.addItem(f"{ch} - {name}")
+            item = QListWidgetItem(f"{ch} - {name}")
+            item.setData(Qt.ItemDataRole.UserRole, ch)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if _channel_enabled(ch) else Qt.CheckState.Unchecked)
+            self.channel_list.addItem(item)
+        self.channel_list.blockSignals(False)
+
+    def on_channel_item_changed(self, item):
+        global channel_enabled
+        ch = item.data(Qt.ItemDataRole.UserRole)
+        if ch is None:
+            return
+        channel_enabled[ch] = item.checkState() == Qt.CheckState.Checked
 
     def add_channel(self):
         ch_id = self.channel_id_input.text().strip()
         name = self.channel_name_input.text().strip()
         formula = self.channel_formula_input.text().strip()
         if ch_id and name and formula:
-            # formula can reference other channels
             wits_channels[ch_id] = (name, lambda f=formula: evaluate_formula(f, wits_channels))
+            channel_enabled[ch_id] = True
             self.update_channel_list()
     
     def copy_ip(self):
@@ -2086,6 +2228,18 @@ class Simulator(QWidget):
         elif text == "WITSML":
             wits_output_format = "witsml"
 
+    def on_wits_tcp_send_toggled(self, checked):
+        global wits_tcp_send_enabled
+        wits_tcp_send_enabled = checked
+
+    def on_wits_ws_send_toggled(self, checked):
+        global wits_ws_send_enabled
+        wits_ws_send_enabled = checked
+
+    def on_wits_feed_toggled(self, checked):
+        global wits_feed_enabled
+        wits_feed_enabled = checked
+
     def start_sim(self):
         global running, quick_mode, server_mode, start_time, server_port
         start_time = time.time()
@@ -2105,40 +2259,84 @@ class Simulator(QWidget):
         running = True
         mode_text = "Quick Mode" if quick_mode else "Realtime Mode"
         local_ip = get_local_ip()
-        
+
         if server_mode:
-            threading.Thread(target=server, args=(server_port,), daemon=True).start()
+            self.status.setText("Starting WITS server...")
+            self.start.setEnabled(False)
+            self.stop.setEnabled(True)
+
+            def _on_ready(err_msg):
+                QTimer.singleShot(0, lambda: self._on_server_ready(err_msg, mode_text, local_ip, server_port))
+
+            threading.Thread(target=server, args=(server_port,), kwargs={"ready_callback": _on_ready}, daemon=True).start()
+            threading.Thread(target=server_websocket, args=(server_port + 1,), daemon=True).start()
             threading.Thread(target=rig_loop, daemon=True).start()
             threading.Thread(target=self.update_display_loop, daemon=True).start()
-            self.status.setText(f"Server Running — {mode_text} — WITS on {local_ip}:{server_port}")
         else:
             threading.Thread(target=client_loop, args=(local_ip, server_port, self.update_display_callback), daemon=True).start()
             self.status.setText(f"Client Mode — connecting to {local_ip}:{server_port}")
-        self.start.setEnabled(False)
-        self.stop.setEnabled(True)
+            self.start.setEnabled(False)
+            self.stop.setEnabled(True)
+
+    def _on_server_ready(self, err_msg, mode_text, local_ip, port):
+        """Called on main thread when server bind succeeds or fails."""
+        if err_msg is not None:
+            self.status.setText(f"Error: {err_msg}")
+            self.start.setEnabled(True)
+            self.stop.setEnabled(False)
+        else:
+            self.status.setText(f"Server Running — {mode_text} — WITS TCP {local_ip}:{port}  WS {local_ip}:{port + 1}")
+            if wits_feed_enabled:
+                try:
+                    mode_text_fmt = self.data_mode.currentText()
+                    data = build_wits(
+                        decoded=(mode_text_fmt == "Decoded WITS"),
+                        xml=(mode_text_fmt == "XML WITS"),
+                        witsml=(mode_text_fmt == "WITSML"),
+                    )
+                    if data:
+                        self.data_update_signal.emit(data)
+                except Exception:
+                    pass
 
     def stop_sim(self):
         global running, clients, neural_drill_connected
         running = False
-        # Close all client connections
-        for client in clients:
+        # Close listening sockets so server threads exit and release ports
+        listen_sock = server_listen_socket_ref[0]
+        if listen_sock is not None:
+            try:
+                listen_sock.close()
+            except Exception:
+                pass
+            server_listen_socket_ref[0] = None
+        ws_sock = server_ws_socket_ref[0]
+        if ws_sock is not None:
+            try:
+                ws_sock.close()
+            except Exception:
+                pass
+            server_ws_socket_ref[0] = None
+        with clients_lock:
+            snapshot = list(clients)
+            clients.clear()
+        for client in snapshot:
             try:
                 client.close()
-            except:
+            except Exception:
                 pass
-        clients = []
-        neural_drill_connected = 0  # Reset connection status
+        neural_drill_connected = 0
         self.status.setText("Stopped")
         self.start.setEnabled(True)
         self.stop.setEnabled(False)
 
     def update_display_loop(self):
         while running and server_mode:
-            mode_text = self.data_mode.currentText()
-            data = build_wits(decoded=(mode_text == "Decoded WITS"), xml=(mode_text == "XML WITS"), witsml=(mode_text == "WITSML"))
-            # Emit signal instead of directly updating UI
-            self.data_update_signal.emit(data)
-            time.sleep(0.1 if quick_mode else 1.0)
+            if wits_feed_enabled:
+                mode_text = self.data_mode.currentText()
+                data = build_wits(decoded=(mode_text == "Decoded WITS"), xml=(mode_text == "XML WITS"), witsml=(mode_text == "WITSML"))
+                self.data_update_signal.emit(data)
+            time.sleep(WITS_SEND_INTERVAL)
 
     def update_display_callback(self, data):
         # Emit signal instead of directly updating UI
@@ -2347,7 +2545,7 @@ class SplashScreen(QWidget):
             lbl.setMinimumSize(logo_w, logo_h)
             lbl.setStyleSheet("background-color: #1a252f;")
             layout.addWidget(lbl, 1)
-        title = QLabel("Neural Drill WITS Simulator v1.12")
+        title = QLabel("Neural Drill WITS Simulator v1.25")
         title.setFixedHeight(self.TITLE_HEIGHT)
         title.setStyleSheet("color: #ecf0f1; font-size: 16px; font-weight: bold; background-color: #1a252f; padding: 8px;")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)

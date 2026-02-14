@@ -13,7 +13,7 @@ if not os.path.exists(release_dir):
 # PyInstaller arguments (wits-ScarSpace.py = full EDM parser + 3D view + WITSML)
 args = [
     'wits-ScarSpace.py',
-    '--name=NeuralDrill_WITS_Simulator_v1.12',
+    '--name=NeuralDrill_WITS_Simulator_v1.25',
     '--onefile',  # Create a single executable file
     '--windowed',  # No console window (for GUI app)
     '--noconsole',  # Don't show console
@@ -52,7 +52,7 @@ if os.path.exists('version_info.txt'):
 try:
     PyInstaller.__main__.run(args)
     print(f"\nBuild complete! Executable is in the '{release_dir}' folder.")
-    print(f"File: NeuralDrill_WITS_Simulator_v1.12.exe")
+    print(f"File: NeuralDrill_WITS_Simulator_v1.25.exe")
 except Exception as e:
     print(f"Error building executable: {e}")
     sys.exit(1)

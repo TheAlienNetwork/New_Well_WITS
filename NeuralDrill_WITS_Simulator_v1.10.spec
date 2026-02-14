@@ -1,6 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 from PyInstaller.utils.hooks import collect_all
 
+SPECPATH = os.path.dirname(os.path.abspath(SPEC))
 datas = []
 binaries = []
 hiddenimports = ['PyQt6.QtCore', 'PyQt6.QtWidgets', 'PyQt6.QtGui', 'matplotlib.backends.backend_qtagg', 'numpy']
@@ -45,5 +47,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     version='version_info.txt',
-    icon='NONE',
+    icon=os.path.join(SPECPATH, 'WITS Simulator logo.ico') if os.path.isfile(os.path.join(SPECPATH, 'WITS Simulator logo.ico')) else None,
 )
