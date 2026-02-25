@@ -122,13 +122,30 @@ wits_channels = {
     "0118": ("Total EW", lambda: SURVEY_EW),
     "0119": ("A-Total", lambda: math.sqrt(SURVEY_NS**2 + SURVEY_EW**2)),
     "0121": ("B-Total", lambda: math.sqrt(SURVEY_NS**2 + SURVEY_EW**2 + SURVEY_TVD**2) if SURVEY_TVD > 0 else 0),
+    # 6-axis survey (gravity Gx,Gy,Gz and magnetometer Bx,By,Bz from SURVEY_INC/SURVEY_AZ)
+    "0124": ("Gx", lambda: math.sin(math.radians(SURVEY_INC)) * math.cos(math.radians(SURVEY_AZ))),
+    "0125": ("Gy", lambda: math.sin(math.radians(SURVEY_INC)) * math.sin(math.radians(SURVEY_AZ))),
+    "0126": ("Gz", lambda: math.cos(math.radians(SURVEY_INC))),
+    "0127": ("Bx", lambda: 55.0 * math.sin(math.radians(SURVEY_INC)) * math.cos(math.radians(SURVEY_AZ))),
+    "0128": ("By", lambda: 55.0 * math.sin(math.radians(SURVEY_INC)) * math.sin(math.radians(SURVEY_AZ))),
+    "0129": ("Bz", lambda: 55.0 * math.cos(math.radians(SURVEY_INC))),
 }
 # Per-channel enable: ch_id -> True/False. Missing key = enabled (default True).
 channel_enabled = {ch: True for ch in wits_channels}
 
+# When "6-Axis Survey" is selected, exclude standard survey qualifiers (Inc, Az, Dip, etc.) from WITS.
+wits_survey_data_mode = "standard"  # "standard" | "6axis"; set by Survey data dropdown in UI
+STANDARD_SURVEY_CHANNELS = frozenset([
+    "0002", "0003", "0110", "0111", "0112", "0116", "0117", "0118", "0119", "0121", "0122", "0123"
+])  # Inclination, Azimuth, Toolface, Dip, Total NS/EW, A-Total, B-Total, MTF, HTF
+
 def _channel_enabled(ch):
-    """True if channel should be included in WITS output."""
+    """True if channel should be included in WITS output (user enable/disable)."""
     return channel_enabled.get(ch, True)
+
+def _channel_included_in_wits(ch):
+    """True if channel should be included in current WITS output (Bit Depth, MD, Inc, Az, B/A-Totals, Dip, and 6-axis)."""
+    return _channel_enabled(ch)
 
 # -----------------------------
 # WITSML Channel to UOM (Unit of Measure) Mapping
@@ -150,6 +167,12 @@ witsml_uom_mapping = {
     "0118": "ft",     # Total EW - feet
     "0119": "ft",     # A-Total - feet
     "0121": "ft",     # B-Total - feet
+    "0124": "unitless",  # Gx - gravity component
+    "0125": "unitless",  # Gy - gravity component
+    "0126": "unitless",  # Gz - gravity component
+    "0127": "microT",    # Bx - magnetometer µT
+    "0128": "microT",    # By - magnetometer µT
+    "0129": "microT",    # Bz - magnetometer µT
     "0001": "ft",     # Depth - feet
     "0002": "dega",   # Inclination - degrees
     "0003": "dega",   # Azimuth - degrees
@@ -258,12 +281,12 @@ def build_witsml():
         witsml_frame += '      <columnIndex>0</columnIndex>\n'
         witsml_frame += '    </logCurveInfo>\n'
         
-        # Add logCurveInfo for each channel (only enabled)
+        # Add logCurveInfo for each channel (only enabled; 6-axis mode excludes standard survey qualifiers)
         column_index = 1
         for ch, (name, func) in wits_channels.items():
             if ch in ["0101", "0102", "0108"]:
                 continue
-            if not _channel_enabled(ch):
+            if not _channel_included_in_wits(ch):
                 continue
             # Get UOM for this channel
             uom = witsml_uom_mapping.get(ch, "unitless")
@@ -281,12 +304,12 @@ def build_witsml():
         # Index value (Bit Depth)
         witsml_frame += f'      <data>{safe_float(BIT):.2f},'
         
-        # Add data values for each channel (only enabled)
+        # Add data values for each channel (only enabled; 6-axis mode excludes standard survey qualifiers)
         data_values = []
         for ch, (name, func) in wits_channels.items():
             if ch in ["0101", "0102", "0108"]:
                 continue
-            if not _channel_enabled(ch):
+            if not _channel_included_in_wits(ch):
                 continue
             try:
                 val = func()
@@ -370,7 +393,7 @@ def build_wits(decoded=False, xml=False, witsml=False):
                 for ch, (name, func) in wits_channels.items():
                     if ch in ["0101", "0102", "0108"]:
                         continue
-                    if not _channel_enabled(ch):
+                    if not _channel_included_in_wits(ch):
                         continue
                     try:
                         val = func()
@@ -414,7 +437,7 @@ def build_wits(decoded=False, xml=False, witsml=False):
                 for ch, (name, func) in wits_channels.items():
                     if ch in ["0101", "0102", "0108"]:
                         continue
-                    if not _channel_enabled(ch):
+                    if not _channel_included_in_wits(ch):
                         continue
                     try:
                         val = func()
@@ -437,7 +460,7 @@ def build_wits(decoded=False, xml=False, witsml=False):
             frame = "Neural Drill\n"
             frame += "=" * 50 + "\n"
             for ch, (name, func) in wits_channels.items():
-                if not _channel_enabled(ch):
+                if not _channel_included_in_wits(ch):
                     continue
                 try:
                     val = func()
@@ -1665,36 +1688,82 @@ class EDRPlotWidget(FigureCanvasQTAgg):
 class SurveyWindow(QDialog):
     def __init__(self, survey_data, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Survey Results")
-        self.setGeometry(300, 300, 400, 350)
         self.survey_data = survey_data
+        is_6axis = survey_data.get("survey_type") == "6axis"
+        self.setWindowTitle("6-Axis Survey Results" if is_6axis else "Survey Results")
+        self.setGeometry(300, 300, 440, 480 if is_6axis else 350)
         
         layout = QVBoxLayout()
-        
-        # Survey values display
         values_layout = QGridLayout()
-        values_layout.addWidget(QLabel("Bit Depth:"), 0, 0)
-        values_layout.addWidget(QLabel(f"{survey_data['bit_depth']:.2f} ft"), 0, 1)
-        values_layout.addWidget(QLabel("Inclination:"), 1, 0)
-        values_layout.addWidget(QLabel(f"{survey_data['inc']:.2f}°"), 1, 1)
-        values_layout.addWidget(QLabel("Azimuth:"), 2, 0)
-        values_layout.addWidget(QLabel(f"{survey_data['az']:.2f}°"), 2, 1)
-        values_layout.addWidget(QLabel("Dip:"), 3, 0)
-        values_layout.addWidget(QLabel(f"{survey_data['dip']:.2f}°"), 3, 1)
-        values_layout.addWidget(QLabel("Tool Face:"), 4, 0)
-        values_layout.addWidget(QLabel(f"{survey_data['tf']:.2f}°"), 4, 1)
-        values_layout.addWidget(QLabel("Tool Temp:"), 5, 0)
-        values_layout.addWidget(QLabel(f"{survey_data['tool_temp']:.2f}°F"), 5, 1)
-        values_layout.addWidget(QLabel("B-Total:"), 6, 0)
-        values_layout.addWidget(QLabel(f"{survey_data['btotal']:.2f}"), 6, 1)
-        values_layout.addWidget(QLabel("A-Total:"), 7, 0)
-        values_layout.addWidget(QLabel(f"{survey_data['atotal']:.2f}"), 7, 1)
         
-        group = QGroupBox("Survey Values")
+        if is_6axis:
+            # Bit Depth, MD, Inc, Az, B-Total, A-Total, Dip then 6-axis (with WITS qualifiers)
+            row = 0
+            values_layout.addWidget(QLabel("0108 Bit Depth:"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data.get('bit_depth', 0):.2f} ft"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("0102 MD:"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data.get('md', 0):.2f} ft"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("0110 Inc:"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data.get('inc', 0):.2f}°"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("0111 Az:"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data.get('az', 0):.2f}°"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("0121 B-Total:"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data.get('btotal', 0):.2f}"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("0119 A-Total:"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data.get('atotal', 0):.2f}"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("0116 Dip:"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data.get('dip', 0):.2f}°"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("0124 Gx (gravity):"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data.get('gx', 0):.4f}"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("0125 Gy (gravity):"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['gy']:.4f}"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("0126 Gz (gravity):"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['gz']:.4f}"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("0127 Bx (mag, µT):"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['bx']:.2f}"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("0128 By (mag, µT):"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['by']:.2f}"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("0129 Bz (mag, µT):"), row, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['bz']:.2f}"), row, 1)
+            row += 1
+            values_layout.addWidget(QLabel("Time:"), row, 0)
+            values_layout.addWidget(QLabel(survey_data.get("timestamp", "")), row, 1)
+        else:
+            values_layout.addWidget(QLabel("Bit Depth:"), 0, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['bit_depth']:.2f} ft"), 0, 1)
+            values_layout.addWidget(QLabel("Inclination:"), 1, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['inc']:.2f}°"), 1, 1)
+            values_layout.addWidget(QLabel("Azimuth:"), 2, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['az']:.2f}°"), 2, 1)
+            values_layout.addWidget(QLabel("Dip:"), 3, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['dip']:.2f}°"), 3, 1)
+            values_layout.addWidget(QLabel("Tool Face:"), 4, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['tf']:.2f}°"), 4, 1)
+            values_layout.addWidget(QLabel("Tool Temp:"), 5, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['tool_temp']:.2f}°F"), 5, 1)
+            values_layout.addWidget(QLabel("B-Total:"), 6, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['btotal']:.2f}"), 6, 1)
+            values_layout.addWidget(QLabel("A-Total:"), 7, 0)
+            values_layout.addWidget(QLabel(f"{survey_data['atotal']:.2f}"), 7, 1)
+            values_layout.addWidget(QLabel("Time:"), 8, 0)
+            values_layout.addWidget(QLabel(survey_data.get("timestamp", "")), 8, 1)
+        
+        group = QGroupBox("6-Axis Survey Values" if is_6axis else "Survey Values")
         group.setLayout(values_layout)
         layout.addWidget(group)
         
-        # Buttons
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -1720,6 +1789,9 @@ class Simulator(QWidget):
         self.data_update_signal.connect(self.update_display_safe)
         self.survey_complete_signal.connect(self.show_survey_window)
         self.survey_log_signal.connect(self.append_survey_log)
+        
+        # Survey data type: "standard" or "6axis" (shared by WITS and Survey tabs)
+        self.survey_data_mode = "standard"
         
         # Create tab widget
         tabs = QTabWidget()
@@ -1792,6 +1864,16 @@ class Simulator(QWidget):
         data_mode_layout.addWidget(self.data_mode)
         wits_layout.addLayout(data_mode_layout)
         wits_layout.addWidget(QLabel("TCP and WebSocket (port+1) send the format selected above."))
+        
+        # Survey data type (WITS tab)
+        survey_type_layout = QHBoxLayout()
+        survey_type_layout.addWidget(QLabel("Survey data:"))
+        self.survey_type_combo_wits = QComboBox()
+        self.survey_type_combo_wits.addItems(["Standard Survey", "6-Axis Survey"])
+        self.survey_type_combo_wits.currentIndexChanged.connect(self.on_survey_data_type_changed)
+        survey_type_layout.addWidget(self.survey_type_combo_wits)
+        survey_type_layout.addStretch()
+        wits_layout.addLayout(survey_type_layout)
 
         # Send toggles: enable/disable WITS output
         send_toggles_layout = QHBoxLayout()
@@ -1844,6 +1926,16 @@ class Simulator(QWidget):
         # Survey Simulation Tab
         survey_tab = QWidget()
         survey_layout = QVBoxLayout()
+        
+        # Survey data type (Survey tab) - kept in sync with WITS tab
+        survey_type_row = QHBoxLayout()
+        survey_type_row.addWidget(QLabel("Survey data:"))
+        self.survey_type_combo_survey = QComboBox()
+        self.survey_type_combo_survey.addItems(["Standard Survey", "6-Axis Survey"])
+        self.survey_type_combo_survey.currentIndexChanged.connect(self.on_survey_data_type_changed)
+        survey_type_row.addWidget(self.survey_type_combo_survey)
+        survey_type_row.addStretch()
+        survey_layout.addLayout(survey_type_row)
         
         # Survey simulation controls
         survey_controls = QHBoxLayout()
@@ -2228,6 +2320,16 @@ class Simulator(QWidget):
         elif text == "WITSML":
             wits_output_format = "witsml"
 
+    def on_survey_data_type_changed(self, index):
+        global wits_survey_data_mode
+        self.survey_data_mode = "6axis" if index == 1 else "standard"
+        wits_survey_data_mode = self.survey_data_mode
+        # Keep the other tab's dropdown in sync
+        other = self.survey_type_combo_survey if self.sender() is self.survey_type_combo_wits else self.survey_type_combo_wits
+        other.blockSignals(True)
+        other.setCurrentIndex(index)
+        other.blockSignals(False)
+
     def on_wits_tcp_send_toggled(self, checked):
         global wits_tcp_send_enabled
         wits_tcp_send_enabled = checked
@@ -2358,7 +2460,7 @@ class Simulator(QWidget):
             threading.Thread(target=self.run_survey_simulation, daemon=True).start()
     
     def run_survey_simulation(self):
-        global BIT, INC, AZ, TF, NS, EW, TVD
+        global BIT, MD, INC, AZ, TF, NS, EW, TVD
         
         messages = [
             "Initializing survey sequence...",
@@ -2381,34 +2483,65 @@ class Simulator(QWidget):
             log_msg = f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {msg}"
             self.survey_log_signal.emit(log_msg)  # Use signal for thread-safe update
         
-        # Get current survey values
+        # Get current survey values; build standard or 6-axis data based on mode
+        use_6axis = getattr(self, "survey_data_mode", "standard") == "6axis"
         dip = math.degrees(math.atan2(math.sqrt(NS**2 + EW**2), TVD)) if TVD > 0 else 0
         atotal = math.sqrt(NS**2 + EW**2)
         btotal = math.sqrt(NS**2 + EW**2 + TVD**2)  # B-total calculation
         tool_temp = 165.0 + random.uniform(-10, 10)  # Simulated tool temp
+        timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         
-        survey_data = {
-            'bit_depth': BIT,
-            'inc': INC,
-            'az': AZ,
-            'dip': dip,
-            'tf': TF,
-            'tool_temp': tool_temp,
-            'btotal': btotal,
-            'atotal': atotal,
-            'timestamp': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        }
-        
-        # Display values in message log using signals
-        self.survey_log_signal.emit(f"\n[{datetime.datetime.now().strftime('%H:%M:%S')}] Survey Values:")
-        self.survey_log_signal.emit(f"  Bit Depth: {BIT:.2f} ft")
-        self.survey_log_signal.emit(f"  Inclination: {INC:.2f}°")
-        self.survey_log_signal.emit(f"  Azimuth: {AZ:.2f}°")
-        self.survey_log_signal.emit(f"  Dip: {dip:.2f}°")
-        self.survey_log_signal.emit(f"  Tool Face: {TF:.2f}°")
-        self.survey_log_signal.emit(f"  Tool Temp: {tool_temp:.2f}°F")
-        self.survey_log_signal.emit(f"  B-Total: {btotal:.2f}")
-        self.survey_log_signal.emit(f"  A-Total: {atotal:.2f}\n")
+        if use_6axis:
+            # 6-axis: gravity (Gx,Gy,Gz) and magnetometer (Bx,By,Bz) from inclination/azimuth
+            inc_rad = math.radians(INC)
+            az_rad = math.radians(AZ)
+            gx = math.sin(inc_rad) * math.cos(az_rad)
+            gy = math.sin(inc_rad) * math.sin(az_rad)
+            gz = math.cos(inc_rad)
+            B_total = 55.0  # µT typical Earth field
+            bx = B_total * math.sin(inc_rad) * math.cos(az_rad)
+            by = B_total * math.sin(inc_rad) * math.sin(az_rad)
+            bz = B_total * math.cos(inc_rad)
+            survey_data = {
+                'survey_type': '6axis',
+                'bit_depth': BIT,
+                'md': MD,
+                'inc': INC,
+                'az': AZ,
+                'btotal': btotal,
+                'atotal': atotal,
+                'dip': dip,
+                'gx': gx, 'gy': gy, 'gz': gz,
+                'bx': bx, 'by': by, 'bz': bz,
+                'timestamp': timestamp
+            }
+            self.survey_log_signal.emit(f"\n[{datetime.datetime.now().strftime('%H:%M:%S')}] 6-Axis Survey Values:")
+            self.survey_log_signal.emit(f"  Bit Depth: {BIT:.2f} ft  MD: {MD:.2f} ft")
+            self.survey_log_signal.emit(f"  Inc: {INC:.2f}°  Az: {AZ:.2f}°  B-Total: {btotal:.2f}  A-Total: {atotal:.2f}  Dip: {dip:.2f}°")
+            self.survey_log_signal.emit(f"  Gx: {gx:.4f}  Gy: {gy:.4f}  Gz: {gz:.4f}")
+            self.survey_log_signal.emit(f"  Bx: {bx:.2f}  By: {by:.2f}  Bz: {bz:.2f} µT\n")
+        else:
+            survey_data = {
+                'survey_type': 'standard',
+                'bit_depth': BIT,
+                'inc': INC,
+                'az': AZ,
+                'dip': dip,
+                'tf': TF,
+                'tool_temp': tool_temp,
+                'btotal': btotal,
+                'atotal': atotal,
+                'timestamp': timestamp
+            }
+            self.survey_log_signal.emit(f"\n[{datetime.datetime.now().strftime('%H:%M:%S')}] Survey Values:")
+            self.survey_log_signal.emit(f"  Bit Depth: {BIT:.2f} ft")
+            self.survey_log_signal.emit(f"  Inclination: {INC:.2f}°")
+            self.survey_log_signal.emit(f"  Azimuth: {AZ:.2f}°")
+            self.survey_log_signal.emit(f"  Dip: {dip:.2f}°")
+            self.survey_log_signal.emit(f"  Tool Face: {TF:.2f}°")
+            self.survey_log_signal.emit(f"  Tool Temp: {tool_temp:.2f}°F")
+            self.survey_log_signal.emit(f"  B-Total: {btotal:.2f}")
+            self.survey_log_signal.emit(f"  A-Total: {atotal:.2f}\n")
         time.sleep(0.2)  # Small delay to ensure messages are processed
         
         # Signal to show survey window (only if still running)
@@ -2433,16 +2566,32 @@ class Simulator(QWidget):
     def update_survey_table(self):
         global surveys
         self.survey_table.setRowCount(len(surveys))
+        # Use 9 columns; headers reflect standard survey; 6-axis rows use cols 1-6 for Gx,Gy,Gz,Bx,By,Bz
+        self.survey_table.setColumnCount(9)
+        self.survey_table.setHorizontalHeaderLabels([
+            "Bit Depth", "Inc/Gx", "Az/Gy", "Dip/Gz", "TF/Bx", "Temp/By", "B-Tot/Bz", "A-Total", "Time"
+        ])
         for row, survey in enumerate(surveys):
-            self.survey_table.setItem(row, 0, QTableWidgetItem(f"{survey['bit_depth']:.2f}"))
-            self.survey_table.setItem(row, 1, QTableWidgetItem(f"{survey['inc']:.2f}"))
-            self.survey_table.setItem(row, 2, QTableWidgetItem(f"{survey['az']:.2f}"))
-            self.survey_table.setItem(row, 3, QTableWidgetItem(f"{survey['dip']:.2f}"))
-            self.survey_table.setItem(row, 4, QTableWidgetItem(f"{survey['tf']:.2f}"))
-            self.survey_table.setItem(row, 5, QTableWidgetItem(f"{survey['tool_temp']:.2f}"))
-            self.survey_table.setItem(row, 6, QTableWidgetItem(f"{survey['btotal']:.2f}"))
-            self.survey_table.setItem(row, 7, QTableWidgetItem(f"{survey['atotal']:.2f}"))
-            self.survey_table.setItem(row, 8, QTableWidgetItem(survey['timestamp']))
+            if survey.get("survey_type") == "6axis":
+                self.survey_table.setItem(row, 0, QTableWidgetItem(f"{survey['bit_depth']:.2f}"))
+                self.survey_table.setItem(row, 1, QTableWidgetItem(f"{survey['gx']:.4f}"))
+                self.survey_table.setItem(row, 2, QTableWidgetItem(f"{survey['gy']:.4f}"))
+                self.survey_table.setItem(row, 3, QTableWidgetItem(f"{survey['gz']:.4f}"))
+                self.survey_table.setItem(row, 4, QTableWidgetItem(f"{survey['bx']:.2f}"))
+                self.survey_table.setItem(row, 5, QTableWidgetItem(f"{survey['by']:.2f}"))
+                self.survey_table.setItem(row, 6, QTableWidgetItem(f"{survey['bz']:.2f}"))
+                self.survey_table.setItem(row, 7, QTableWidgetItem(""))
+                self.survey_table.setItem(row, 8, QTableWidgetItem(survey.get("timestamp", "")))
+            else:
+                self.survey_table.setItem(row, 0, QTableWidgetItem(f"{survey['bit_depth']:.2f}"))
+                self.survey_table.setItem(row, 1, QTableWidgetItem(f"{survey['inc']:.2f}"))
+                self.survey_table.setItem(row, 2, QTableWidgetItem(f"{survey['az']:.2f}"))
+                self.survey_table.setItem(row, 3, QTableWidgetItem(f"{survey['dip']:.2f}"))
+                self.survey_table.setItem(row, 4, QTableWidgetItem(f"{survey['tf']:.2f}"))
+                self.survey_table.setItem(row, 5, QTableWidgetItem(f"{survey['tool_temp']:.2f}"))
+                self.survey_table.setItem(row, 6, QTableWidgetItem(f"{survey['btotal']:.2f}"))
+                self.survey_table.setItem(row, 7, QTableWidgetItem(f"{survey['atotal']:.2f}"))
+                self.survey_table.setItem(row, 8, QTableWidgetItem(survey.get("timestamp", "")))
     
     def start_edr_simulation(self):
         global edr_wob, edr_rop, edr_torque, edr_rpm, edr_standpipe, edr_flow, edr_depth
@@ -2578,6 +2727,7 @@ app = QApplication(sys.argv)
 main_win = Simulator()
 
 def show_main_after_splash():
+    main_win.setWindowState(main_win.windowState() | Qt.WindowState.WindowMaximized)
     main_win.show()
 
 splash = SplashScreen(show_main_after_splash)
