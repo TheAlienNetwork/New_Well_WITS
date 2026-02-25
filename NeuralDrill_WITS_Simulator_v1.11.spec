@@ -1,7 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 from PyInstaller.utils.hooks import collect_all
 
+# Portable paths relative to this spec file (no hardcoded C:\... paths)
+spec_dir = os.path.dirname(os.path.abspath(SPEC))
 datas = []
+for name in ('WITS Simulator logo.png', 'WITS Simulator logo.ico'):
+    path = os.path.join(spec_dir, name)
+    if os.path.isfile(path):
+        datas.append((path, '.'))
+icon_path = os.path.join(spec_dir, 'WITS Simulator logo.ico')
 binaries = []
 hiddenimports = ['PyQt6.QtCore', 'PyQt6.QtWidgets', 'PyQt6.QtGui', 'matplotlib.backends.backend_qtagg', 'mpl_toolkits.mplot3d', 'numpy']
 tmp_ret = collect_all('matplotlib')
@@ -45,5 +53,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     version='version_info.txt',
-    icon='NONE',
+    icon=icon_path if os.path.isfile(icon_path) else 'NONE',
 )
