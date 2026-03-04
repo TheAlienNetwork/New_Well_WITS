@@ -98,6 +98,13 @@ wits_channels = {
     "0118": ("Total EW", lambda: SURVEY_EW),
     "0119": ("A-Total", lambda: math.sqrt(SURVEY_NS**2 + SURVEY_EW**2)),
     "0121": ("B-Total", lambda: math.sqrt(SURVEY_NS**2 + SURVEY_EW**2 + SURVEY_TVD**2) if SURVEY_TVD > 0 else 0),
+    # 6-axis survey (gravity Gx,Gy,Gz and magnetometer Bx,By,Bz from SURVEY_INC/SURVEY_AZ)
+    "0124": ("Gx", lambda: math.sin(math.radians(SURVEY_INC)) * math.cos(math.radians(SURVEY_AZ))),
+    "0125": ("Gy", lambda: math.sin(math.radians(SURVEY_INC)) * math.sin(math.radians(SURVEY_AZ))),
+    "0126": ("Gz", lambda: math.cos(math.radians(SURVEY_INC))),
+    "0127": ("Bx", lambda: 55.0 * math.sin(math.radians(SURVEY_INC)) * math.cos(math.radians(SURVEY_AZ))),
+    "0128": ("By", lambda: 55.0 * math.sin(math.radians(SURVEY_INC)) * math.sin(math.radians(SURVEY_AZ))),
+    "0129": ("Bz", lambda: 55.0 * math.cos(math.radians(SURVEY_INC))),
     "0120": ("Neural Drill", lambda: neural_drill_connected)
 }
 

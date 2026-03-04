@@ -8,6 +8,7 @@ import random
 import datetime
 import hashlib
 import base64
+import json
 import xml.etree.ElementTree as ET
 from collections import deque, defaultdict
 from PyQt6.QtWidgets import (
@@ -43,8 +44,10 @@ SURVEY_AZ = 90.0  # Survey azimuth (only updates after survey)
 SURVEY_TVD = 0.0  # Survey TVD (only updates after survey)
 SURVEY_NS = 0.0  # Survey NS (only updates after survey)
 SURVEY_EW = 0.0  # Survey EW (only updates after survey)
-connection_depth = 90.0
+SURVEY_TOOL_TEMP = 165.0  # Tool temp (only updates after connection)
+connection_depth = 95.0  # Stand length (ft); when block height reaches 0, add stand and survey
 last_conn_md = MD
+block_height_start = 95.0  # Block height starts at 95 ft, decreases as bit drills
 TF = 0  # Tool Face (Gravity Tool Face)
 MTF = 0  # Magnetic Tool Face
 HTF = 0  # High Side Tool Face
@@ -70,10 +73,13 @@ server_port = 7000
 WITS_SEND_INTERVAL = 1.0
 neural_drill_connected = 0  # Connection status: 1 = connected, 0 = not connected
 surveys = []  # Store saved surveys
-wits_output_format = "raw"  # Output format: "raw", "decoded", "xml", or "witsml"
+pending_surveys_queue = []  # Surveys from connection (block height 0) to show popup
+pending_surveys_lock = threading.Lock()
+wits_output_format = "raw"  # Kept for legacy; network output always uses raw WITS now.
 wits_tcp_send_enabled = True   # Toggle: send WITS over TCP
 wits_ws_send_enabled = True    # Toggle: send WITS over WebSocket
 wits_feed_enabled = True       # Toggle: update in-app WITS Feed display
+ws_send_json = False           # Legacy toggle; no effect now that WS always sends raw WITS
 
 # WITSML Configuration
 witsml_well_uid = "NeuralDrill-Well-001"
@@ -95,26 +101,23 @@ edr_depth = 0.0  # Starting depth for EDR plots
 # -----------------------------
 # Default WITS Channels
 # -----------------------------
+# NOTE (industry‑standard friendly):
+# - We avoid using 0001–0010, which the WITS 0 spec reserves for well IDs,
+#   sidetrack numbers, etc. Instead we expose time/depth and drilling data
+#   using widely adopted 01xx/01xx‑style item IDs plus vendor‑specific 011x/012x.
 wits_channels = {
-    "0001": ("Depth", lambda: BIT),  # Channel 01 - Depth
-    "0002": ("Inclination", lambda: SURVEY_INC),  # Channel 02 - Inclination (survey value)
-    "0003": ("Azimuth", lambda: SURVEY_AZ),  # Channel 03 - Azimuth (survey value)
-    "0004": ("ROP", lambda: ROP),  # Channel 04 - ROP
-    "0005": ("Gamma", lambda: GAMMA),  # Channel 05 - Gamma
-    "0006": ("Gas", lambda: GAS),  # Channel 06 - Gas
-    "0007": ("Torque", lambda: TORQUE),  # Channel 07 - Torque
-    "0008": ("Standpipe Pressure", lambda: STANDPIPE_PRESSURE),  # Channel 08 - Standpipe Pressure
-    "0009": ("Mud Weight", lambda: MUD_WEIGHT),  # Channel 09 - Mud Weight
-    "0010": ("Vibration", lambda: VIBRATION),  # Channel 10 - Vibration
-    "0101": ("Time", lambda: int(time.time()-start_time)),
-    "0102": ("Hole Depth", lambda: MD),
-    "0108": ("Bit Depth", lambda: BIT),
+    "0101": ("Time", lambda: int(time.time()-start_time)),  # Elapsed time (s) → app channel 1
+    "0104": ("Hole Depth", lambda: MD),                     # App default channel 4
+    "0108": ("Bit Depth", lambda: BIT),                     # App default channel 8
+    "0130": ("Block Height", lambda: max(0.0, block_height_start - (BIT - last_conn_md))),  # 95 ft at start, 0 when drilled 95 ft
     "0110": ("Inclination", lambda: SURVEY_INC),
     "0111": ("Azimuth", lambda: SURVEY_AZ),
-    "0112": ("Toolface", lambda: MTF if SURVEY_INC < 6.0 else HTF),  # Use MTF if inc < 6°, HTF if >= 6°
-    "0122": ("Magnetic Tool Face", lambda: MTF),
-    "0123": ("High Side Tool Face", lambda: HTF),
-    "0113": ("Gamma", lambda: GAMMA),
+    "0112": ("Toolface", lambda: MTF if SURVEY_INC < 6.0 else HTF),  # Updates while drilling (MTF/HTF from rig loop)
+    "0122": ("Magnetic Tool Face", lambda: MTF),   # Updates while drilling
+    "0123": ("High Side Tool Face", lambda: HTF),  # Updates while drilling
+    "0131": ("Tool Temp", lambda: SURVEY_TOOL_TEMP),  # Only updates on connection
+    "0163": ("Channel 32", lambda: MTF if SURVEY_INC < 6.0 else HTF),  # WITS ID 63, unit deg (Toolface)
+    "0144": ("Gamma", lambda: GAMMA),                      # App default directional gamma channel 44
     "0114": ("ROP", lambda: ROP),
     "0115": ("TVD", lambda: TVD),
     "0116": ("Dip", lambda: math.degrees(math.atan2(math.sqrt(SURVEY_NS**2 + SURVEY_EW**2), SURVEY_TVD)) if SURVEY_TVD > 0 else 0),
@@ -132,12 +135,15 @@ wits_channels = {
 }
 # Per-channel enable: ch_id -> True/False. Missing key = enabled (default True).
 channel_enabled = {ch: True for ch in wits_channels}
+# Store formulas for custom channels (user-added); built-in channels have no entry
+channel_formulas = {}
 
-# When "6-Axis Survey" is selected, exclude standard survey qualifiers (Inc, Az, Dip, etc.) from WITS.
-wits_survey_data_mode = "standard"  # "standard" | "6axis"; set by Survey data dropdown in UI
-STANDARD_SURVEY_CHANNELS = frozenset([
-    "0002", "0003", "0110", "0111", "0112", "0116", "0117", "0118", "0119", "0121", "0122", "0123"
-])  # Inclination, Azimuth, Toolface, Dip, Total NS/EW, A-Total, B-Total, MTF, HTF
+def _sync_channel_enabled():
+    """Ensure channel_enabled has all keys from wits_channels (new channels default enabled)."""
+    global channel_enabled
+    for ch in wits_channels:
+        if ch not in channel_enabled:
+            channel_enabled[ch] = True
 
 def _channel_enabled(ch):
     """True if channel should be included in WITS output (user enable/disable)."""
@@ -152,14 +158,17 @@ def _channel_included_in_wits(ch):
 # -----------------------------
 witsml_uom_mapping = {
     "0101": "s",      # Time - seconds
-    "0102": "ft",     # Hole Depth - feet
-    "0108": "ft",     # Bit Depth - feet
+    "0104": "ft",     # Hole Depth - feet (channel 4)
+    "0108": "ft",     # Bit Depth - feet (channel 8)
     "0110": "dega",   # Inclination - degrees
     "0111": "dega",   # Azimuth - degrees
     "0112": "dega",   # Toolface - degrees
     "0122": "dega",   # Magnetic Tool Face - degrees
     "0123": "dega",   # High Side Tool Face - degrees
-    "0113": "API",    # Gamma - API units
+    "0144": "API",    # Gamma - API units (directional gamma channel 44)
+    "0130": "ft",     # Block Height - feet
+    "0131": "degF",   # Tool Temp - degrees F (only on connection)
+    "0163": "dega",   # Channel 32 - WITS ID 63, unit deg
     "0114": "ft/h",   # ROP - feet per hour
     "0115": "ft",     # TVD - feet
     "0116": "dega",   # Dip - degrees
@@ -173,16 +182,6 @@ witsml_uom_mapping = {
     "0127": "microT",    # Bx - magnetometer µT
     "0128": "microT",    # By - magnetometer µT
     "0129": "microT",    # Bz - magnetometer µT
-    "0001": "ft",     # Depth - feet
-    "0002": "dega",   # Inclination - degrees
-    "0003": "dega",   # Azimuth - degrees
-    "0004": "ft/h",   # ROP - feet per hour
-    "0005": "API",    # Gamma - API units
-    "0006": "unitless", # Gas - unitless
-    "0007": "kft.lbf", # Torque - kilo foot-pounds
-    "0008": "psi",    # Standpipe Pressure - psi
-    "0009": "ppg",    # Mud Weight - pounds per gallon
-    "0010": "g",      # Vibration - g-force
 }
 
 # -----------------------------
@@ -284,7 +283,7 @@ def build_witsml():
         # Add logCurveInfo for each channel (only enabled; 6-axis mode excludes standard survey qualifiers)
         column_index = 1
         for ch, (name, func) in wits_channels.items():
-            if ch in ["0101", "0102", "0108"]:
+            if ch in ["0101", "0104", "0108"]:
                 continue
             if not _channel_included_in_wits(ch):
                 continue
@@ -307,7 +306,7 @@ def build_witsml():
         # Add data values for each channel (only enabled; 6-axis mode excludes standard survey qualifiers)
         data_values = []
         for ch, (name, func) in wits_channels.items():
-            if ch in ["0101", "0102", "0108"]:
+            if ch in ["0101", "0104", "0108"]:
                 continue
             if not _channel_included_in_wits(ch):
                 continue
@@ -340,6 +339,7 @@ def build_witsml():
 # Build WITS frame
 # -----------------------------
 def build_wits(decoded=False, xml=False, witsml=False):
+    global wits_output_format
     def safe_float(val):
         """Convert value to float, handling None, NaN, and other edge cases"""
         try:
@@ -372,6 +372,8 @@ def build_wits(decoded=False, xml=False, witsml=False):
             return 0
 
     with rig_state_lock:
+        # Always build standard WITS Level 0 frames for interoperability
+        # for external consumption. XML/WITSML/JSON are no longer used for network output.
         if witsml:
             return build_witsml()
         if xml:
@@ -384,14 +386,14 @@ def build_wits(decoded=False, xml=False, witsml=False):
                 xml_frame += '    <Record ID="00">\n'
                 if _channel_enabled("0101"):
                     xml_frame += f'      <Item ID="0101">{safe_int(time.time() - start_time)}</Item>\n'
-                if _channel_enabled("0102"):
-                    xml_frame += f'      <Item ID="0102">{safe_float(MD):.2f}</Item>\n'
+                if _channel_enabled("0104"):
+                    xml_frame += f'      <Item ID="0104">{safe_float(MD):.2f}</Item>\n'
                 if _channel_enabled("0108"):
                     xml_frame += f'      <Item ID="0108">{safe_float(BIT):.2f}</Item>\n'
                 xml_frame += '    </Record>\n'
                 xml_frame += '    <Record ID="02">\n'
                 for ch, (name, func) in wits_channels.items():
-                    if ch in ["0101", "0102", "0108"]:
+                    if ch in ["0101", "0104", "0108"]:
                         continue
                     if not _channel_included_in_wits(ch):
                         continue
@@ -416,26 +418,33 @@ def build_wits(decoded=False, xml=False, witsml=False):
                 traceback.print_exc()
                 return '<?xml version="1.0" encoding="UTF-8"?>\n<WITS>\n  <Error>Failed to build XML frame</Error>\n</WITS>\n'
         if not decoded:
-            # Standard WITS Level 0 (ASCII): Record 00 (header) + Record 02 (drilling data), CRLF line endings.
-            # Packet delimiters && / !! per common WITS practice for clear frame boundaries.
+            # Standard WITS Level 0 (ASCII) with explicit frame markers expected by your app:
+            #   &&          ← start of frame
+            #   00          ← header record
+            #   0101,...    ← elapsed time
+            #   0104,...    ← hole depth (channel 4)
+            #   0108,...    ← bit depth (channel 8)
+            #   02          ← data record
+            #   <other channels...>
+            #   !!          ← end of frame
             try:
+                # Record 00 header
                 frame = "&&\r\n"
                 frame += "00\r\n"
-                if _channel_enabled("0101"):
-                    frame += f"0101,{safe_int(time.time() - start_time)}\r\n"
-                if _channel_enabled("0102"):
-                    frame += f"0102,{safe_float(MD):.2f}\r\n"
-                if _channel_enabled("0108"):
-                    frame += f"0108,{safe_float(BIT):.2f}\r\n"
+                frame += f"0101,{safe_int(time.time() - start_time)}\r\n"
+                frame += f"0104,{safe_float(MD):.2f}\r\n"   # Hole Depth → channel 4
+                frame += f"0108,{safe_float(BIT):.2f}\r\n"  # Bit Depth → channel 8
             except Exception as e:
                 print(f"[WITS ERROR] Error building Record 00: {e}")
                 import traceback
                 traceback.print_exc()
-                frame = "&&\r\n00\r\n0101,0\r\n0102,0.00\r\n0108,0.00\r\n"
+                frame = "&&\r\n00\r\n0101,0\r\n0104,0.00\r\n0108,0.00\r\n"
+            # Record 02 drilling data
             try:
                 frame += "02\r\n"
                 for ch, (name, func) in wits_channels.items():
-                    if ch in ["0101", "0102", "0108"]:
+                    # Skip channels already in Record 00
+                    if ch in ["0101", "0104", "0108"]:
                         continue
                     if not _channel_included_in_wits(ch):
                         continue
@@ -1142,8 +1151,14 @@ def _ws_send_text(conn, text):
     conn.sendall(header + payload)
 
 def _ws_client_handler(conn, addr):
-    """Send WITS over WebSocket (same format as TCP: raw/XML/WITSML per Data View)."""
-    global wits_output_format, wits_ws_send_enabled
+    """Send WITS over WebSocket.
+
+    - By default, sends the same WITS text stream as TCP (raw/XML/WITSML).
+    - If ws_send_json is True, wraps each WITS frame in a JSON object so
+      browser clients can safely JSON.parse(...) while still accessing the
+      original WITS text inside the payload.
+    """
+    global wits_output_format, wits_ws_send_enabled, ws_send_json
     if not _ws_handshake(conn):
         try:
             conn.close()
@@ -1162,11 +1177,8 @@ def _ws_client_handler(conn, addr):
             if not wits_ws_send_enabled:
                 time.sleep(WITS_SEND_INTERVAL)
                 continue
-            data = build_wits(
-                decoded=(wits_output_format == "decoded"),
-                xml=(wits_output_format == "xml"),
-                witsml=(wits_output_format == "witsml"),
-            )
+            # Always send standard WITS Level 0 frames over WebSocket (same as TCP)
+            data = build_wits(decoded=False, xml=False, witsml=False)
             if data:
                 _ws_send_text(conn, data)
                 frames_sent += 1
@@ -1265,9 +1277,10 @@ def client_handler(conn):
 
     # Send initial WITS frame only if TCP send is enabled
     if wits_tcp_send_enabled:
-        data = build_wits(decoded=(wits_output_format == "decoded"), xml=(wits_output_format == "xml"), witsml=(wits_output_format == "witsml"))
+        # Always send standard WITS Level 0 frames to TCP clients
+        data = build_wits(decoded=False, xml=False, witsml=False)
         if not data or not data.strip():
-            data = build_wits(decoded=False, xml=(wits_output_format == "xml"), witsml=(wits_output_format == "witsml"))
+            data = build_wits(decoded=False, xml=False, witsml=False)
         try:
             _wits_send_all(conn, data.encode("utf-8"))
             frames_sent += 1
@@ -1427,10 +1440,10 @@ def client_loop(host="127.0.0.1", port=7000, update_callback=None):
 # Connection Sequence (Pumps Down, Pumps Up, Survey)
 # -----------------------------
 def connection_sequence():
-    """Simulate connection sequence: pumps down, pumps up, survey"""
+    """Simulate connection sequence: pumps down, pumps up, survey (populate survey when block height reaches 0)"""
     global STANDPIPE_PRESSURE, TORQUE, ROP, INC, AZ, TF, MTF, HTF, GAMMA
     global GAS, MUD_WEIGHT, VIBRATION
-    global SURVEY_INC, SURVEY_AZ, SURVEY_TVD, SURVEY_NS, SURVEY_EW
+    global SURVEY_INC, SURVEY_AZ, SURVEY_TVD, SURVEY_NS, SURVEY_EW, SURVEY_TOOL_TEMP
     # Pumps Down
     with rig_state_lock:
         STANDPIPE_PRESSURE = random.uniform(500, 1000)
@@ -1456,9 +1469,30 @@ def connection_sequence():
         SURVEY_TVD = TVD
         SURVEY_NS = NS
         SURVEY_EW = EW
+        tool_temp = 165.0 + random.uniform(-10, 10)
+        SURVEY_TOOL_TEMP = tool_temp
         GAMMA = random.uniform(60, 140)
         GAS = random.uniform(0, 5)
         ROP = random.uniform(40, 90) if not quick_mode else random.uniform(4000, 9000)
+        # Build survey data for popup (block height reached 0)
+        dip = math.degrees(math.atan2(math.sqrt(NS**2 + EW**2), TVD)) if TVD > 0 else 0
+        atotal = math.sqrt(NS**2 + EW**2)
+        btotal = math.sqrt(NS**2 + EW**2 + TVD**2) if TVD > 0 else 0
+        survey_data = {
+            'survey_type': 'standard',
+            'bit_depth': BIT,
+            'md': MD,
+            'inc': INC,
+            'az': AZ,
+            'dip': dip,
+            'tf': TF,
+            'tool_temp': tool_temp,
+            'btotal': btotal,
+            'atotal': atotal,
+            'timestamp': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        }
+        with pending_surveys_lock:
+            pending_surveys_queue.append(survey_data)
 
 # -----------------------------
 # Rig Simulation Loop
@@ -1782,7 +1816,7 @@ class Simulator(QWidget):
     
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Neural Drill WITS Simulator v1.25")
+        self.setWindowTitle("Neural Drill WITS Simulator v1.26")
         self.setGeometry(200, 200, 900, 750)
         
         # Connect signal to slot for thread-safe updates
@@ -1855,15 +1889,15 @@ class Simulator(QWidget):
         wits_layout.addWidget(self.quick_checkbox)
         wits_layout.addWidget(self.server_checkbox)
 
-        # Raw/Decoded/XML/WITSML
+        # Data View (visual only; network output is always standard WITS Level 0)
         data_mode_layout = QHBoxLayout()
         data_mode_layout.addWidget(QLabel("Data View:"))
         self.data_mode = QComboBox()
-        self.data_mode.addItems(["Raw WITS", "Decoded WITS", "XML WITS", "WITSML"])
+        self.data_mode.addItems(["Raw WITS"])
         self.data_mode.currentTextChanged.connect(self.on_data_mode_changed)
         data_mode_layout.addWidget(self.data_mode)
         wits_layout.addLayout(data_mode_layout)
-        wits_layout.addWidget(QLabel("TCP and WebSocket (port+1) send the format selected above."))
+        wits_layout.addWidget(QLabel("WITS is sent as standard Level 0 over TCP."))
         
         # Survey data type (WITS tab)
         survey_type_layout = QHBoxLayout()
@@ -1875,16 +1909,12 @@ class Simulator(QWidget):
         survey_type_layout.addStretch()
         wits_layout.addLayout(survey_type_layout)
 
-        # Send toggles: enable/disable WITS output
+        # Send toggles: enable/disable WITS output (TCP only)
         send_toggles_layout = QHBoxLayout()
         self.wits_tcp_send_cb = QCheckBox("Send WITS over TCP")
         self.wits_tcp_send_cb.setChecked(True)
         self.wits_tcp_send_cb.toggled.connect(self.on_wits_tcp_send_toggled)
         send_toggles_layout.addWidget(self.wits_tcp_send_cb)
-        self.wits_ws_send_cb = QCheckBox("Send WITS over WebSocket")
-        self.wits_ws_send_cb.setChecked(True)
-        self.wits_ws_send_cb.toggled.connect(self.on_wits_ws_send_toggled)
-        send_toggles_layout.addWidget(self.wits_ws_send_cb)
         self.wits_feed_cb = QCheckBox("Update WITS Feed display")
         self.wits_feed_cb.setChecked(True)
         self.wits_feed_cb.toggled.connect(self.on_wits_feed_toggled)
@@ -1903,8 +1933,11 @@ class Simulator(QWidget):
         channel_layout.addWidget(QLabel("Name"), 0, 1)
         channel_layout.addWidget(QLabel("Formula/Value"), 0, 2)
         self.channel_id_input = QLineEdit()
+        self.channel_id_input.setPlaceholderText("e.g. 0163")
         self.channel_name_input = QLineEdit()
+        self.channel_name_input.setPlaceholderText("e.g. Toolface")
         self.channel_formula_input = QLineEdit()
+        self.channel_formula_input.setPlaceholderText("e.g. BIT or MTF (select channel to edit)")
         self.add_channel_btn = QPushButton("Add / Update Channel")
         self.add_channel_btn.clicked.connect(self.add_channel)
         channel_layout.addWidget(self.channel_id_input, 1, 0)
@@ -1916,6 +1949,7 @@ class Simulator(QWidget):
         # Channel list (checkable: unchecked = channel disabled in WITS output)
         self.channel_list = QListWidget()
         self.channel_list.itemChanged.connect(self.on_channel_item_changed)
+        self.channel_list.itemSelectionChanged.connect(self.on_channel_selected)
         self.update_channel_list()
         wits_layout.addWidget(QLabel("Active WITS Channels (uncheck to disable in output):"))
         wits_layout.addWidget(self.channel_list)
@@ -2080,10 +2114,17 @@ class Simulator(QWidget):
         self.setLayout(main_layout)
 
     def update_channel_list(self):
+        _sync_channel_enabled()
         self.channel_list.blockSignals(True)
         self.channel_list.clear()
         for ch, (name, func) in wits_channels.items():
-            item = QListWidgetItem(f"{ch} - {name}")
+            # Show WITS ID, name, and app channel number (01NN -> ch NN)
+            app_ch = ch.replace("01", "", 1) if ch.startswith("01") and len(ch) >= 4 else ch
+            try:
+                ch_num = int(app_ch) if app_ch.isdigit() else app_ch
+            except ValueError:
+                ch_num = app_ch
+            item = QListWidgetItem(f"{ch} - {name} (ch {ch_num})")
             item.setData(Qt.ItemDataRole.UserRole, ch)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked if _channel_enabled(ch) else Qt.CheckState.Unchecked)
@@ -2097,14 +2138,49 @@ class Simulator(QWidget):
             return
         channel_enabled[ch] = item.checkState() == Qt.CheckState.Checked
 
+    def on_channel_selected(self):
+        """When user selects a channel, populate the edit fields for editing."""
+        items = self.channel_list.selectedItems()
+        if not items:
+            self.channel_id_input.clear()
+            self.channel_name_input.clear()
+            self.channel_formula_input.clear()
+            self.channel_formula_input.setReadOnly(False)
+            return
+        item = items[0]
+        ch = item.data(Qt.ItemDataRole.UserRole)
+        if ch is None or ch not in wits_channels:
+            return
+        name, _ = wits_channels[ch]
+        self.channel_id_input.setText(ch)
+        self.channel_name_input.setText(name)
+        formula = channel_formulas.get(ch)
+        if formula is not None:
+            self.channel_formula_input.setText(formula)
+            self.channel_formula_input.setReadOnly(False)
+        else:
+            self.channel_formula_input.setText("(built-in)")
+            self.channel_formula_input.setReadOnly(True)
+
     def add_channel(self):
+        global channel_formulas
         ch_id = self.channel_id_input.text().strip()
         name = self.channel_name_input.text().strip()
         formula = self.channel_formula_input.text().strip()
-        if ch_id and name and formula:
+        if not ch_id or not name:
+            return
+        is_builtin = ch_id in wits_channels and ch_id not in channel_formulas
+        if is_builtin:
+            # Only update name for built-in channels
+            wits_channels[ch_id] = (name, wits_channels[ch_id][1])
+        else:
+            # New channel or custom channel: need formula
+            if not formula or formula == "(built-in)":
+                return
             wits_channels[ch_id] = (name, lambda f=formula: evaluate_formula(f, wits_channels))
-            channel_enabled[ch_id] = True
-            self.update_channel_list()
+            channel_formulas[ch_id] = formula
+        channel_enabled[ch_id] = True
+        self.update_channel_list()
     
     def copy_ip(self):
         clipboard = QApplication.clipboard()
@@ -2310,15 +2386,10 @@ class Simulator(QWidget):
             self.edm_data_tabs.addTab(tab_widget, f"{display_name} ({len(rows)})")
     
     def on_data_mode_changed(self, text):
+        # Data View is now visual-only; network output is always standard WITS Level 0.
+        # Keep wits_output_format aligned for any legacy code paths that may still read it.
         global wits_output_format
-        if text == "Raw WITS":
-            wits_output_format = "raw"
-        elif text == "Decoded WITS":
-            wits_output_format = "decoded"
-        elif text == "XML WITS":
-            wits_output_format = "xml"
-        elif text == "WITSML":
-            wits_output_format = "witsml"
+        wits_output_format = "raw"
 
     def on_survey_data_type_changed(self, index):
         global wits_survey_data_mode
@@ -2341,6 +2412,10 @@ class Simulator(QWidget):
     def on_wits_feed_toggled(self, checked):
         global wits_feed_enabled
         wits_feed_enabled = checked
+
+    def on_ws_json_toggled(self, checked):
+        global ws_send_json
+        ws_send_json = checked
 
     def start_sim(self):
         global running, quick_mode, server_mode, start_time, server_port
@@ -2371,7 +2446,6 @@ class Simulator(QWidget):
                 QTimer.singleShot(0, lambda: self._on_server_ready(err_msg, mode_text, local_ip, server_port))
 
             threading.Thread(target=server, args=(server_port,), kwargs={"ready_callback": _on_ready}, daemon=True).start()
-            threading.Thread(target=server_websocket, args=(server_port + 1,), daemon=True).start()
             threading.Thread(target=rig_loop, daemon=True).start()
             threading.Thread(target=self.update_display_loop, daemon=True).start()
         else:
@@ -2387,15 +2461,11 @@ class Simulator(QWidget):
             self.start.setEnabled(True)
             self.stop.setEnabled(False)
         else:
-            self.status.setText(f"Server Running — {mode_text} — WITS TCP {local_ip}:{port}  WS {local_ip}:{port + 1}")
+            self.status.setText(f"Server Running — {mode_text} — WITS TCP {local_ip}:{port}")
             if wits_feed_enabled:
                 try:
-                    mode_text_fmt = self.data_mode.currentText()
-                    data = build_wits(
-                        decoded=(mode_text_fmt == "Decoded WITS"),
-                        xml=(mode_text_fmt == "XML WITS"),
-                        witsml=(mode_text_fmt == "WITSML"),
-                    )
+                    # Show the same standard WITS Level 0 frame in the in-app feed
+                    data = build_wits(decoded=False, xml=False, witsml=False)
                     if data:
                         self.data_update_signal.emit(data)
                 except Exception:
@@ -2434,6 +2504,12 @@ class Simulator(QWidget):
 
     def update_display_loop(self):
         while running and server_mode:
+            # Show survey popup when block height reached 0 (connection added stand)
+            with pending_surveys_lock:
+                pending = list(pending_surveys_queue)
+                pending_surveys_queue.clear()
+            for survey_data in pending:
+                self.survey_complete_signal.emit(survey_data)
             if wits_feed_enabled:
                 mode_text = self.data_mode.currentText()
                 data = build_wits(decoded=(mode_text == "Decoded WITS"), xml=(mode_text == "XML WITS"), witsml=(mode_text == "WITSML"))
@@ -2559,9 +2635,10 @@ class Simulator(QWidget):
         except Exception as e:
             print(f"Error showing survey window: {e}")
         finally:
-            # Ensure buttons are re-enabled
-            self.survey_sim_running = False
-            self.survey_start_btn.setEnabled(True)
+            # Re-enable only when this was a manual survey (not auto from block height 0)
+            if self.survey_sim_running:
+                self.survey_sim_running = False
+                self.survey_start_btn.setEnabled(True)
     
     def update_survey_table(self):
         global surveys
@@ -2694,7 +2771,7 @@ class SplashScreen(QWidget):
             lbl.setMinimumSize(logo_w, logo_h)
             lbl.setStyleSheet("background-color: #1a252f;")
             layout.addWidget(lbl, 1)
-        title = QLabel("Neural Drill WITS Simulator v1.25")
+        title = QLabel("Neural Drill WITS Simulator v1.26")
         title.setFixedHeight(self.TITLE_HEIGHT)
         title.setStyleSheet("color: #ecf0f1; font-size: 16px; font-weight: bold; background-color: #1a252f; padding: 8px;")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
