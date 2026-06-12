@@ -1,5 +1,5 @@
 @echo off
-echo Building Neural Drill WITS Simulator v1.00...
+echo Building Neural Drill WITS Simulator v1.30...
 echo.
 
 REM Check if Python is available

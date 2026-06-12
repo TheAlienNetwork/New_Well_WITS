@@ -13,7 +13,7 @@ if not os.path.exists(release_dir):
 # PyInstaller arguments (wits-ScarSpace.py = full EDM parser + 3D view + WITSML)
 args = [
     'wits-ScarSpace.py',
-    '--name=NeuralDrill_WITS_Simulator_v1.11',
+    '--name=NeuralDrill_WITS_Simulator_v1.30',
     '--onefile',  # Create a single executable file
     '--windowed',  # No console window (for GUI app)
     '--noconsole',  # Don't show console
@@ -45,6 +45,11 @@ splash_logo = os.path.join(script_dir, "WITS Simulator logo.png")
 if os.path.exists(splash_logo):
     args.append(f"--add-data={splash_logo};.")
 
+# Bundle WITS channel template (Neural Drill / RNA channel parity)
+wits_template = os.path.join(script_dir, "wits_file_template.json")
+if os.path.exists(wits_template):
+    args.append(f"--add-data={wits_template};.")
+
 # Add version info if version_info.txt exists
 if os.path.exists('version_info.txt'):
     args.append('--version-file=version_info.txt')
@@ -52,7 +57,7 @@ if os.path.exists('version_info.txt'):
 try:
     PyInstaller.__main__.run(args)
     print(f"\nBuild complete! Executable is in the '{release_dir}' folder.")
-    print(f"File: NeuralDrill_WITS_Simulator_v1.11.exe")
+    print(f"File: NeuralDrill_WITS_Simulator_v1.30.exe")
 except Exception as e:
     print(f"Error building executable: {e}")
     sys.exit(1)
